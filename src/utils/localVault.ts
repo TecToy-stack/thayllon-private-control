@@ -787,6 +787,90 @@ export function clearRememberedUsername(): void {
   }
 }
 
+const ACTIVE_SESSION_KEY = 'orbe_active_session_v1';
+const EXPLICIT_LOGOUT_KEY = 'orbe_explicit_logout_v1';
+
+export interface ActiveSessionPointer {
+  cpfId: string;
+  updatedAt: string;
+}
+
+export function saveActiveSessionPointer(cpfId: string): void {
+  try {
+    if (!cpfId.trim()) return;
+    const pointer: ActiveSessionPointer = {
+      cpfId: cpfId.trim(),
+      updatedAt: new Date().toISOString(),
+    };
+    safeLocalStorageSet(ACTIVE_SESSION_KEY, JSON.stringify(pointer), { allowEvict: true });
+    safeLocalStorageSet(EXPLICIT_LOGOUT_KEY, '0', { allowEvict: true });
+    void saveLocalMetaRecord(ACTIVE_SESSION_KEY, pointer);
+    void saveLocalMetaRecord(EXPLICIT_LOGOUT_KEY, '0');
+  } catch {
+    // Ignore storage quota issues
+  }
+}
+
+export async function loadActiveSessionPointer(): Promise<ActiveSessionPointer | null> {
+  try {
+    const raw = safeLocalStorageGet(ACTIVE_SESSION_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<ActiveSessionPointer>;
+      if (parsed?.cpfId && typeof parsed.cpfId === 'string') {
+        return {
+          cpfId: parsed.cpfId,
+          updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : '',
+        };
+      }
+    }
+  } catch {
+    // Fallback to IndexedDB below
+  }
+
+  try {
+    const idbPointer = await loadLocalMetaRecord<ActiveSessionPointer>(ACTIVE_SESSION_KEY);
+    if (idbPointer?.cpfId && typeof idbPointer.cpfId === 'string') {
+      safeLocalStorageSet(ACTIVE_SESSION_KEY, JSON.stringify(idbPointer), { allowEvict: true });
+      return idbPointer;
+    }
+  } catch {
+    // Ignore IDB failure
+  }
+
+  return null;
+}
+
+export function clearActiveSessionPointer(): void {
+  try {
+    safeLocalStorageRemove(ACTIVE_SESSION_KEY);
+    void deleteLocalMetaRecord(ACTIVE_SESSION_KEY);
+  } catch {
+    // Ignore
+  }
+}
+
+export function markExplicitLogout(loggedOut: boolean): void {
+  try {
+    const flag = loggedOut ? '1' : '0';
+    safeLocalStorageSet(EXPLICIT_LOGOUT_KEY, flag, { allowEvict: true });
+    void saveLocalMetaRecord(EXPLICIT_LOGOUT_KEY, flag);
+  } catch {
+    // Ignore
+  }
+}
+
+export async function wasExplicitlyLoggedOut(): Promise<boolean> {
+  try {
+    const ls = safeLocalStorageGet(EXPLICIT_LOGOUT_KEY);
+    if (ls === '1') return true;
+    if (ls === '0') return false;
+    const idbFlag = await loadLocalMetaRecord<string>(EXPLICIT_LOGOUT_KEY);
+    return idbFlag === '1';
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Restaura CPF lembrado, rascunho cadastral, usuário e máscara de privacidade do IndexedDB
  * caso o localStorage tenha sido limpo por atualização de WebView/PWA.
@@ -819,6 +903,12 @@ export async function rehydrateIdentityFromIdb(): Promise<boolean> {
       const idbMask = await loadLocalMetaRecord<string>(LAST_CPF_PRIVACY_KEY);
       if (idbMask === '1' || idbMask === '0') {
         safeLocalStorageSet(LAST_CPF_PRIVACY_KEY, idbMask, { allowEvict: true });
+      }
+    }
+    if (safeLocalStorageGet(EXPLICIT_LOGOUT_KEY) === null) {
+      const idbLogout = await loadLocalMetaRecord<string>(EXPLICIT_LOGOUT_KEY);
+      if (idbLogout === '1' || idbLogout === '0') {
+        safeLocalStorageSet(EXPLICIT_LOGOUT_KEY, idbLogout, { allowEvict: true });
       }
     }
   } catch {

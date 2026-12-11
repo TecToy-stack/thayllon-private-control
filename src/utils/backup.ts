@@ -201,6 +201,8 @@ export function hasOperationalDataForBackup(state: AppState): boolean {
     state.accounts.length > 0 ||
     (state.creditCards?.length ?? 0) > 0 ||
     (state.cardPurchases?.length ?? 0) > 0 ||
+    (state.caixinhas?.length ?? 0) > 0 ||
+    (state.caixinhaMovements?.length ?? 0) > 0 ||
     state.goals.length > 0 ||
     (state.recurringBills?.length ?? 0) > 0
   );
@@ -213,19 +215,23 @@ export function buildSanitizedBackupPayload(
 ) {
   return sanitizeBackupObject({
     app: 'ORBE Finanças',
-    formatVersion: 3,
+    formatVersion: 4,
     exportedAt,
     owner: {
       fullName: profile.fullName,
       maskedCpf: profile.maskedCpf,
     },
     state: {
+      schemaVersion: state.schemaVersion ?? 4,
       rows: state.rows,
       entries: state.entries,
       accounts: state.accounts,
       creditCards: state.creditCards ?? [],
       cardPurchases: state.cardPurchases ?? [],
       paidCardInvoices: state.paidCardInvoices ?? {},
+      caixinhas: state.caixinhas ?? [],
+      caixinhaMovements: state.caixinhaMovements ?? [],
+      migratedLegacySavingsRowIds: state.migratedLegacySavingsRowIds ?? [],
       rules: state.rules,
       goals: state.goals,
       recurringBills: state.recurringBills ?? [],
@@ -243,30 +249,77 @@ export function buildBackupFilename(date = new Date()): string {
   return `orbe-financas-backup-${dateStamp}.json`;
 }
 
-export function triggerJsonBlobDownload(jsonString: string, filename: string): void {
-  const blob = new Blob([jsonString], { type: 'application/json;charset=utf-8' });
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement('a');
-  link.href = url;
-  link.download = filename;
-  link.rel = 'noopener noreferrer';
-  document.body.appendChild(link);
-  link.click();
-  document.body.removeChild(link);
-  window.setTimeout(() => URL.revokeObjectURL(url), 1500);
+export function triggerJsonBlobDownload(
+  jsonString: string,
+  filename: string
+): { ok: boolean; errorMessage?: string } {
+  let url: string | null = null;
+  try {
+    const blob = new Blob([jsonString], { type: 'application/json;charset=utf-8' });
+    url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = filename;
+    link.rel = 'noopener noreferrer';
+    link.style.display = 'none';
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    window.setTimeout(() => {
+      try {
+        if (url) URL.revokeObjectURL(url);
+      } catch {
+        // Ignore revoke errors
+      }
+    }, 1500);
+    return { ok: true };
+  } catch (err: unknown) {
+    if (url) {
+      try {
+        URL.revokeObjectURL(url);
+      } catch {
+        // Ignore
+      }
+    }
+    return {
+      ok: false,
+      errorMessage:
+        err instanceof Error ? err.message : 'Download automático bloqueado neste navegador.',
+    };
+  }
 }
 
 export function exportVaultBackupJSON(
   state: AppState,
   profile: Pick<UserProfile, 'fullName' | 'maskedCpf'>
-): { filename: string; exportedAt: string } {
+): {
+  filename: string;
+  exportedAt: string;
+  jsonString: string;
+  downloadTriggered: boolean;
+  inIframe: boolean;
+  errorMessage?: string;
+} {
   const now = new Date();
   const exportedAt = now.toISOString();
   const filename = buildBackupFilename(now);
   const sanitizedPayload = buildSanitizedBackupPayload(state, profile, exportedAt);
-  const json = JSON.stringify(sanitizedPayload, null, 2);
-  triggerJsonBlobDownload(json, filename);
-  return { filename, exportedAt };
+  const jsonString = JSON.stringify(sanitizedPayload, null, 2);
+  let inIframe = false;
+  try {
+    inIframe = window.self !== window.top;
+  } catch {
+    inIframe = true;
+  }
+  const res = triggerJsonBlobDownload(jsonString, filename);
+  return {
+    filename,
+    exportedAt,
+    jsonString,
+    downloadTriggered: res.ok,
+    inIframe,
+    errorMessage: res.errorMessage,
+  };
 }
 
 export async function getAutoBackupStatus(cpfId: string): Promise<AutoBackupStatus> {

@@ -69,6 +69,9 @@ export interface TransactionEntry {
   merchant?: string;
   paymentMethod?: PaymentMethod;
   entryNature?: EntryNature;
+  creditCardId?: string;
+  linkedCardPurchaseId?: string;
+  linkedInvoiceKey?: string;
   installments?: string;
   installmentCurrent?: number;
   installmentTotal?: number;
@@ -163,6 +166,30 @@ export interface SavingsGoal {
   createdAt: string;
 }
 
+export interface CaixinhaBox {
+  id: string;
+  name: string;
+  color?: string;
+  targetAmount?: number;
+  balance: number;
+  migratedFromRowId?: string;
+  migratedInitialBalance?: number;
+  createdAt: string;
+}
+
+export interface CaixinhaMovement {
+  id: string;
+  caixinhaId: string;
+  type: 'deposit' | 'withdraw';
+  amount: number;
+  year: number;
+  month: number; // 0..11
+  day: number;
+  accountId?: string;
+  note?: string;
+  createdAt: string;
+}
+
 export type AppLanguage = 'pt' | 'en' | 'es';
 
 export interface AppSettings {
@@ -220,12 +247,16 @@ export interface ChatMessage {
 }
 
 export interface AppState {
+  schemaVersion?: number;
   rows: CategoryRow[];
   entries: TransactionEntry[];
   accounts: BankAccount[];
   creditCards?: CreditCardAccount[];
   cardPurchases?: CreditCardPurchase[];
   paidCardInvoices?: Record<string, boolean>;
+  caixinhas?: CaixinhaBox[];
+  caixinhaMovements?: CaixinhaMovement[];
+  migratedLegacySavingsRowIds?: string[];
   rules: AutoRule[];
   goals: SavingsGoal[];
   recurringBills?: RecurringBill[];

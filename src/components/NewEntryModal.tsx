@@ -4,6 +4,7 @@ import {
   AppLanguage,
   BankAccount,
   CategoryRow,
+  CreditCardAccount,
   EntryNature,
   EntryStatus,
   PaymentMethod,
@@ -62,14 +63,19 @@ interface NewEntryModalProps {
   isOpen: boolean;
   rows: CategoryRow[];
   accounts: BankAccount[];
+  creditCards?: CreditCardAccount[];
   activeYear: number;
   defaultMonth: number;
   initialFlowType?: 'income' | 'expense';
   autoStartVoice?: boolean;
   language: AppLanguage;
   onClose: () => void;
-  onAddEntry: (entry: Omit<TransactionEntry, 'id' | 'createdAt'>) => void;
+  onAddEntry: (
+    entry: Omit<TransactionEntry, 'id' | 'createdAt'>,
+    options?: { cardInstallments?: number }
+  ) => void;
   onAddRow?: (row: Omit<CategoryRow, 'id' | 'order'>) => CategoryRow | void;
+  onOpenCardsHub?: () => void;
 }
 
 function getPaidStatusLabel(isIncome: boolean, language: AppLanguage): string {
@@ -97,6 +103,7 @@ export const NewEntryModal: React.FC<NewEntryModalProps> = ({
   isOpen,
   rows,
   accounts,
+  creditCards = [],
   activeYear,
   defaultMonth,
   initialFlowType,
@@ -105,6 +112,7 @@ export const NewEntryModal: React.FC<NewEntryModalProps> = ({
   onClose,
   onAddEntry,
   onAddRow,
+  onOpenCardsHub,
 }) => {
   const t = getTranslations(language);
   const monthNamesFull = getMonthNamesFull(language);
@@ -135,6 +143,7 @@ export const NewEntryModal: React.FC<NewEntryModalProps> = ({
   const [amount, setAmount] = useState('');
   const [shortDescription, setShortDescription] = useState('');
   const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>('pix');
+  const [selectedCardId, setSelectedCardId] = useState(creditCards[0]?.id ?? '');
   const [entryNature, setEntryNature] = useState<EntryNature>('standard');
   const [installmentCurrent, setInstallmentCurrent] = useState('1');
   const [installmentTotal, setInstallmentTotal] = useState('1');
@@ -576,12 +585,15 @@ export const NewEntryModal: React.FC<NewEntryModalProps> = ({
     if (accountId !== 'manual' && !accounts.some((a) => a.id === accountId)) {
       setAccountId(accounts[0]?.id ?? 'manual');
     }
+    if (!selectedCardId || !creditCards.some((c) => c.id === selectedCardId)) {
+      setSelectedCardId(creditCards[0]?.id ?? '');
+    }
 
     if (autoStartVoice) {
       void startVoiceCapture({ resetTranscript: true });
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isOpen, defaultMonth, activeYear, accounts, initialFlowType, autoStartVoice]);
+  }, [isOpen, defaultMonth, activeYear, accounts, creditCards, initialFlowType, autoStartVoice]);
 
   useEffect(() => {
     return () => {
@@ -607,27 +619,34 @@ export const NewEntryModal: React.FC<NewEntryModalProps> = ({
         ? Math.trunc(entryYear)
         : activeYear;
     const currentRow = rows.find((r) => r.id === rowId);
-    const instTot = Math.min(48, Math.max(1, parseInt(installmentTotal, 10) || 1));
+    const isCreditExpense = flowType === 'expense' && paymentMethod === 'credit';
+    const maxInst = isCreditExpense ? 24 : 48;
+    const instTot = Math.min(maxInst, Math.max(1, parseInt(installmentTotal, 10) || 1));
     const instCur = Math.min(instTot, Math.max(1, parseInt(installmentCurrent, 10) || 1));
     const cleanDesc = shortDescription.trim();
+    const resolvedCardId = isCreditExpense ? selectedCardId || creditCards[0]?.id || undefined : undefined;
 
-    onAddEntry({
-      rowId,
-      year: safeYear,
-      month: safeMonth,
-      day: Math.min(31, Math.max(1, parseInt(day, 10) || 15)),
-      amount: Number(parsed.toFixed(2)),
-      description: cleanDesc || `${currentRow?.name ?? t.modals.newEntryTitle} · ${monthNamesFull[safeMonth]}`,
-      merchant: cleanDesc || currentRow?.name || t.modals.newEntryTitle,
-      paymentMethod,
-      entryNature,
-      installments: instTot > 1 ? `${instCur}/${instTot}` : undefined,
-      installmentCurrent: instTot > 1 ? instCur : undefined,
-      installmentTotal: instTot > 1 ? instTot : undefined,
-      accountId,
-      source: 'manual',
-      status,
-    });
+    onAddEntry(
+      {
+        rowId,
+        year: safeYear,
+        month: safeMonth,
+        day: Math.min(31, Math.max(1, parseInt(day, 10) || 15)),
+        amount: Number(parsed.toFixed(2)),
+        description: cleanDesc || `${currentRow?.name ?? t.modals.newEntryTitle} · ${monthNamesFull[safeMonth]}`,
+        merchant: cleanDesc || currentRow?.name || t.modals.newEntryTitle,
+        paymentMethod,
+        entryNature,
+        creditCardId: resolvedCardId,
+        installments: instTot > 1 ? `${instCur}/${instTot}` : undefined,
+        installmentCurrent: instTot > 1 ? instCur : undefined,
+        installmentTotal: instTot > 1 ? instTot : undefined,
+        accountId: isCreditExpense ? 'manual' : accountId,
+        source: 'manual',
+        status,
+      },
+      isCreditExpense && resolvedCardId ? { cardInstallments: instTot } : undefined
+    );
 
     setAmount('');
     setShortDescription('');
@@ -1166,18 +1185,24 @@ export const NewEntryModal: React.FC<NewEntryModalProps> = ({
           </div>
 
           {/* 5. Forma de Pagamento (1 toque) */}
-          <div>
-            <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
+          <div className="space-y-2.5">
+            <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
               {t.modals.methodLabel}
             </label>
             <div className="flex flex-wrap gap-1.5">
               {paymentOptions.map((method) => {
+                if (flowType === 'income' && method === 'credit') return null;
                 const active = paymentMethod === method;
                 return (
                   <button
                     key={method}
                     type="button"
-                    onClick={() => setPaymentMethod(method)}
+                    onClick={() => {
+                      setPaymentMethod(method);
+                      if (method === 'credit' && !selectedCardId && creditCards[0]) {
+                        setSelectedCardId(creditCards[0].id);
+                      }
+                    }}
                     className={`px-3 py-1.5 rounded-xl text-xs font-medium border transition-colors ${
                       active
                         ? 'bg-blue-600 border-blue-600 text-white font-semibold'
@@ -1189,6 +1214,121 @@ export const NewEntryModal: React.FC<NewEntryModalProps> = ({
                 );
               })}
             </div>
+
+            {/* Seletor imediato de Cartão de Crédito e Parcelas */}
+            {flowType === 'expense' && paymentMethod === 'credit' && (
+              <div className="p-3 rounded-xl bg-blue-50/70 dark:bg-blue-950/25 border border-blue-200 dark:border-blue-500/30 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-blue-900 dark:text-blue-200">
+                    Escolha o Cartão de Crédito
+                  </span>
+                  {creditCards.length === 0 && onOpenCardsHub && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        handleClose();
+                        onOpenCardsHub();
+                      }}
+                      className="text-[11px] font-semibold text-blue-600 dark:text-blue-300 underline"
+                    >
+                      Cadastrar cartão
+                    </button>
+                  )}
+                </div>
+
+                {creditCards.length === 0 ? (
+                  <p className="text-[11px] text-amber-800 dark:text-amber-200 leading-snug">
+                    Nenhum cartão cadastrado na aba Cartões. Cadastre um cartão para vincular faturas e parcelas automaticamente.
+                  </p>
+                ) : (
+                  <div className="space-y-2.5">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                      {creditCards.map((card) => {
+                        const isPicked = (selectedCardId || creditCards[0]?.id) === card.id;
+                        return (
+                          <button
+                            key={card.id}
+                            type="button"
+                            onClick={() => setSelectedCardId(card.id)}
+                            className={`px-3 py-2 rounded-xl border text-left flex items-center gap-2 transition-colors ${
+                              isPicked
+                                ? 'bg-blue-600 border-blue-600 text-white'
+                                : 'bg-white dark:bg-[#111827] border-slate-200 dark:border-white/[0.1] text-slate-800 dark:text-slate-200'
+                            }`}
+                          >
+                            <span
+                              className="h-2.5 w-2.5 rounded-full shrink-0"
+                              style={{ backgroundColor: isPicked ? '#FFFFFF' : card.bankColor || '#2563EB' }}
+                            />
+                            <div className="min-w-0 flex-1">
+                              <div className="text-xs font-semibold truncate">
+                                {card.bankName}
+                                {card.nickname ? ` · ${card.nickname}` : ''}
+                              </div>
+                              <div
+                                className={`text-[10px] font-mono ${
+                                  isPicked ? 'text-blue-100' : 'text-slate-500 dark:text-slate-400'
+                                }`}
+                              >
+                                Fecha D/{String(card.closingDay).padStart(2, '0')} · Venc. D/
+                                {String(card.dueDay).padStart(2, '0')}
+                              </div>
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <label className="text-[11px] font-medium text-blue-900 dark:text-blue-200">
+                        Parcelamento na fatura:
+                      </label>
+                      <select
+                        value={installmentTotal}
+                        onChange={(e) => {
+                          setInstallmentCurrent('1');
+                          setInstallmentTotal(e.target.value);
+                        }}
+                        className="px-2.5 py-1.5 rounded-lg text-xs font-mono bg-white dark:bg-[#111827] border border-blue-200 dark:border-blue-500/30 text-slate-900 dark:text-white"
+                      >
+                        {Array.from({ length: 24 }, (_, idx) => idx + 1).map((n) => (
+                          <option key={n} value={String(n)}>
+                            {n === 1 ? '1x (à vista na fatura)' : `${n}x sem juros`}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
+                )}
+
+                <p className="text-[11px] text-blue-800/90 dark:text-blue-300/90 leading-snug">
+                  Não desconta do saldo em conta agora. Entra na fatura do cartão e só reduz seu dinheiro ao registrar o pagamento da fatura.
+                </p>
+              </div>
+            )}
+
+            {/* Conta bancária para pagamentos à vista / receitas */}
+            {paymentMethod !== 'credit' && flowType !== 'savings' && accounts.length > 0 && (
+              <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-xl bg-slate-50 dark:bg-[#0D1320] border border-slate-200/80 dark:border-white/[0.06]">
+                <span className="text-[11px] font-medium text-slate-600 dark:text-slate-300">
+                  {flowType === 'income' ? 'Entrar em qual conta?' : 'Descontar de qual conta?'}
+                </span>
+                <select
+                  value={accountId}
+                  onChange={(e) => setAccountId(e.target.value)}
+                  className="px-2.5 py-1.5 rounded-lg text-xs bg-white dark:bg-[#111827] border border-slate-200 dark:border-white/[0.1] text-slate-900 dark:text-white"
+                >
+                  {accounts
+                    .filter((a) => a.status === 'active' && a.type !== 'Cartão de Crédito')
+                    .map((a) => (
+                      <option key={a.id} value={a.id}>
+                        {a.institution}
+                      </option>
+                    ))}
+                  <option value="manual">Saldo livre manual</option>
+                </select>
+              </div>
+            )}
           </div>
 
           {/* 6. Situação Individual (Pago / Recebido vs Pendente / Previsto) */}

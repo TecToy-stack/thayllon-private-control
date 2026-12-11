@@ -556,6 +556,8 @@ export function createCleanAppState(): AppState {
     creditCards: [],
     cardPurchases: [],
     paidCardInvoices: {},
+    caixinhas: [],
+    caixinhaMovements: [],
     rules: INITIAL_RULES.map((r) => ({ ...r })),
     goals: [],
     recurringBills: [],
@@ -573,6 +575,17 @@ export function createDemo2026AppState(): AppState {
     creditCards: INITIAL_CREDIT_CARDS.map((c) => ({ ...c })),
     cardPurchases: INITIAL_CARD_PURCHASES.map((p) => ({ ...p })),
     paidCardInvoices: {},
+    caixinhas: [
+      {
+        id: 'cx-emergencia',
+        name: 'Reserva de Emergência',
+        color: '#820AD1',
+        targetAmount: 10000,
+        balance: 0,
+        createdAt: '2026-03-01T10:00:00Z',
+      },
+    ],
+    caixinhaMovements: [],
     rules: INITIAL_RULES.map((r) => ({ ...r })),
     goals: INITIAL_GOALS.map((g) => ({ ...g })),
     recurringBills: [

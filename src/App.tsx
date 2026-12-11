@@ -8,11 +8,12 @@ import {
   AutoRule,
   BankAccount,
   BiometricConfig,
+  CaixinhaBox,
+  CaixinhaMovement,
   CategoryRow,
   ChatMessage,
   CreditCardAccount,
   CreditCardPurchase,
-  EntryNature,
   NavTab,
   RecurringBill,
   SavingsGoal,
@@ -29,9 +30,10 @@ import {
   computeAlerts,
   computeMatrixTotals,
   computeUpcomingCashflowAlerts,
+  isDeduplicatedEntry,
 } from './utils/financeEngine';
 import { sendCashflowAlertNotification } from './utils/permissions';
-import { getInvoiceMonthKey } from './utils/creditCardsEngine';
+import { computeCreditCardSummary, getInvoiceMonthKey } from './utils/creditCardsEngine';
 import {
   AutoBackupStatus,
   createBackupSnapshotAndPersist,
@@ -42,12 +44,15 @@ import {
 } from './utils/backup';
 import { clearLocalVaultCache, saveCadastralDraft, saveLocalVaultCache } from './utils/localVault';
 import {
+  clearActiveSessionOnLogout,
+  persistActiveSessionForUser,
+  restoreActiveUserSession,
   syncVaultState,
   uploadServerBackupSnapshot,
 } from './utils/vaultApi';
+import { migrateAppStateRetroactively } from './utils/stateMigration';
 import {
   loadStoredLanguage,
-  normalizeLanguage,
   saveStoredLanguage,
 } from './utils/i18n';
 import {
@@ -86,150 +91,7 @@ interface AuthSession {
 }
 
 function normalizeRestoredState(rawState?: Partial<AppState> | null): AppState {
-  const clean = createCleanAppState();
-  if (!rawState || !Array.isArray(rawState.rows)) {
-    return clean;
-  }
-  const rawSettings = rawState.settings ?? ({} as Partial<AppSettings>);
-  const rawFocus = Number(rawSettings.focusMonth);
-  const safeFocusMonth = Number.isFinite(rawFocus)
-    ? Math.min(11, Math.max(0, Math.trunc(rawFocus)))
-    : clean.settings.focusMonth;
-  const rawYear = Number(rawSettings.activeYear);
-  const rawClosingDay = Number(rawSettings.closingDay);
-  const rawAutoLock = Number(rawSettings.autoLockMinutes);
-  const rawThreshold = Number(rawSettings.anomalyThresholdPct);
-  const rawLeadDays = Number(rawSettings.alertLeadDays);
-
-  const mergedSettings: AppSettings = {
-    ...clean.settings,
-    ...rawSettings,
-    language: normalizeLanguage(rawSettings.language ?? loadStoredLanguage()),
-    activeYear: Number.isFinite(rawYear) && rawYear >= 1900 && rawYear <= 9999 ? Math.trunc(rawYear) : clean.settings.activeYear,
-    focusMonth: safeFocusMonth,
-    closingDay: Number.isFinite(rawClosingDay) ? Math.min(31, Math.max(1, Math.trunc(rawClosingDay))) : clean.settings.closingDay,
-    autoLockMinutes: Number.isFinite(rawAutoLock) ? Math.max(1, Math.trunc(rawAutoLock)) : clean.settings.autoLockMinutes,
-    anomalyThresholdPct: Number.isFinite(rawThreshold) ? Math.max(10, rawThreshold) : clean.settings.anomalyThresholdPct,
-    alertLeadDays: Number.isFinite(rawLeadDays) ? Math.min(30, Math.max(1, Math.trunc(rawLeadDays))) : clean.settings.alertLeadDays ?? 3,
-  };
-  if (mergedSettings.privacyDefaultOnBoot) {
-    mergedSettings.privacyMode = true;
-  }
-
-  const sanitizedEntries: TransactionEntry[] = Array.isArray(rawState.entries)
-    ? rawState.entries
-        .filter((e): e is TransactionEntry => Boolean(e && typeof e === 'object' && e.id && e.rowId))
-        .map((e) => {
-          const amt = Number(e.amount);
-          const mo = Number(e.month);
-          const dy = Number(e.day);
-          const yr = Number(e.year);
-          const instCur = Number(e.installmentCurrent);
-          const instTot = Number(e.installmentTotal);
-          const validNature: EntryNature =
-            e.entryNature === 'internal_transfer' || e.entryNature === 'invoice_payment'
-              ? e.entryNature
-              : 'standard';
-          return {
-            ...e,
-            year: Number.isFinite(yr) ? Math.trunc(yr) : mergedSettings.activeYear,
-            month: Number.isFinite(mo) ? Math.min(11, Math.max(0, Math.trunc(mo))) : 0,
-            day: Number.isFinite(dy) ? Math.min(31, Math.max(1, Math.trunc(dy))) : 15,
-            amount: Number.isFinite(amt) && amt >= 0 ? amt : 0,
-            entryNature: validNature,
-            installmentCurrent: Number.isFinite(instCur) && instCur >= 1 ? Math.trunc(instCur) : undefined,
-            installmentTotal: Number.isFinite(instTot) && instTot >= 1 ? Math.trunc(instTot) : undefined,
-          };
-        })
-    : [];
-
-  const sanitizedAccounts: BankAccount[] = Array.isArray(rawState.accounts)
-    ? rawState.accounts.filter((a): a is BankAccount => Boolean(a && typeof a === 'object' && a.id))
-    : [];
-
-  const sanitizedCreditCards: CreditCardAccount[] = Array.isArray(rawState.creditCards)
-    ? rawState.creditCards
-        .filter((c): c is CreditCardAccount => Boolean(c && typeof c === 'object' && c.id && c.bankName))
-        .map((c) => {
-          const limit = Number(c.totalLimit);
-          const closing = Number(c.closingDay);
-          const due = Number(c.dueDay);
-          return {
-            ...c,
-            bankColor: c.bankColor || '#2563EB',
-            totalLimit: Number.isFinite(limit) && limit >= 0 ? Number(limit.toFixed(2)) : 0,
-            closingDay: Number.isFinite(closing) ? Math.min(31, Math.max(1, Math.trunc(closing))) : 10,
-            dueDay: Number.isFinite(due) ? Math.min(31, Math.max(1, Math.trunc(due))) : 17,
-          };
-        })
-    : [];
-
-  const sanitizedCardPurchases: CreditCardPurchase[] = Array.isArray(rawState.cardPurchases)
-    ? rawState.cardPurchases
-        .filter((p): p is CreditCardPurchase => Boolean(p && typeof p === 'object' && p.id && p.cardId))
-        .map((p) => {
-          const amt = Number(p.totalAmount);
-          const inst = Number(p.installments);
-          return {
-            ...p,
-            totalAmount: Number.isFinite(amt) && amt >= 0 ? Number(amt.toFixed(2)) : 0,
-            installments: Number.isFinite(inst) ? Math.min(24, Math.max(1, Math.trunc(inst))) : 1,
-          };
-        })
-    : [];
-
-  const sanitizedPaidInvoices: Record<string, boolean> =
-    rawState.paidCardInvoices && typeof rawState.paidCardInvoices === 'object'
-      ? rawState.paidCardInvoices
-      : {};
-
-  const sanitizedRecurringBills: RecurringBill[] = Array.isArray(rawState.recurringBills)
-    ? rawState.recurringBills
-        .filter((b): b is RecurringBill => Boolean(b && typeof b === 'object' && b.id && b.title))
-        .map((b) => {
-          const amt = Number(b.amount);
-          const due = Number(b.dueDay);
-          return {
-            ...b,
-            type: b.type === 'income' ? 'income' : 'debit',
-            active: b.active !== false,
-            amount: Number.isFinite(amt) && amt >= 0 ? Number(amt.toFixed(2)) : 0,
-            dueDay: Number.isFinite(due) ? Math.min(31, Math.max(1, Math.trunc(due))) : 15,
-            statusByMonth:
-              b.statusByMonth && typeof b.statusByMonth === 'object' ? b.statusByMonth : {},
-          };
-        })
-    : [];
-
-  const sanitizedRows = rawState.rows
-    .filter((r) => Boolean(r && typeof r === 'object' && r.id && r.name))
-    .map((r, idx) => ({
-      ...r,
-      block:
-        r.block === 'income' || r.block === 'fixed' || r.block === 'variable' || r.block === 'savings'
-          ? r.block
-          : 'variable',
-      name: String(r.name).trim() || `CATEGORIA ${idx + 1}`,
-      color: typeof r.color === 'string' && r.color.trim() ? r.color.trim() : undefined,
-      icon: typeof r.icon === 'string' && r.icon.trim() ? r.icon.trim() : undefined,
-      order: Number.isFinite(Number(r.order)) ? Number(r.order) : idx + 1,
-      hidden: Boolean(r.hidden),
-    }));
-
-  return {
-    rows: sanitizedRows,
-    entries: sanitizedEntries,
-    accounts: sanitizedAccounts,
-    creditCards: sanitizedCreditCards,
-    cardPurchases: sanitizedCardPurchases,
-    paidCardInvoices: sanitizedPaidInvoices,
-    rules: Array.isArray(rawState.rules) ? rawState.rules : clean.rules,
-    goals: Array.isArray(rawState.goals) ? rawState.goals : [],
-    recurringBills: sanitizedRecurringBills,
-    auditLog: Array.isArray(rawState.auditLog) ? rawState.auditLog : [],
-    settings: mergedSettings,
-    chatHistory: Array.isArray(rawState.chatHistory) ? rawState.chatHistory : [],
-  };
+  return migrateAppStateRetroactively(rawState);
 }
 
 function getBackupDataSignature(s: AppState): string {
@@ -240,12 +102,15 @@ function getBackupDataSignature(s: AppState): string {
     s.creditCards ?? [],
     s.cardPurchases ?? [],
     s.paidCardInvoices ?? {},
+    s.caixinhas ?? [],
+    s.caixinhaMovements ?? [],
     s.goals,
     s.recurringBills ?? [],
   ]);
 }
 
 export default function App() {
+  const [sessionRestoring, setSessionRestoring] = useState(true);
   const [authSession, setAuthSession] = useState<AuthSession | null>(null);
   const [state, setState] = useState<AppState>(() => createCleanAppState());
   const [activeTab, setActiveTab] = useState<NavTab>('matrix');
@@ -286,13 +151,34 @@ export default function App() {
     }, 6500);
   };
 
-  // Limpa chave legada v1 para garantir Primeiro Acesso Real limpo
+  // Preserva usuário ativo e dados migrados ao abrir ou atualizar o app/PWA sem exigir recriar conta
   useEffect(() => {
-    try {
-      localStorage.removeItem('thayllon_private_control_cf2026_v1');
-    } catch {
-      // Ignore
-    }
+    let active = true;
+    restoreActiveUserSession()
+      .then((restored) => {
+        if (!active || !restored) return;
+        const normalized = normalizeRestoredState(restored.appState);
+        skipNextSyncRef.current = true;
+        lastBackupDataSigRef.current = getBackupDataSignature(normalized);
+        setState(normalized);
+        setAuthSession({
+          token: restored.token,
+          cpfId: restored.cpfId,
+          profile: restored.profile,
+          biometric: restored.biometric,
+        });
+        setIsLocked(false);
+      })
+      .catch(() => {
+        // Fallback silencioso para tela de autenticação caso não haja cofre prévio
+      })
+      .finally(() => {
+        if (active) setSessionRestoring(false);
+      });
+
+    return () => {
+      active = false;
+    };
   }, []);
 
   // Theme class sync (light default, dark optional)
@@ -485,6 +371,7 @@ export default function App() {
       profile: payload.profile,
       biometric: payload.biometric,
     });
+    void persistActiveSessionForUser(payload.cpfId);
     saveCadastralDraft({
       fullName: payload.profile.fullName,
       birthDate: payload.profile.birthDate,
@@ -496,6 +383,7 @@ export default function App() {
     });
     setActiveTab('matrix');
     setIsLocked(false);
+    setSessionRestoring(false);
     setSelectedCell(null);
   };
 
@@ -503,6 +391,7 @@ export default function App() {
     if (syncTimeoutRef.current !== null) {
       window.clearTimeout(syncTimeoutRef.current);
     }
+    void clearActiveSessionOnLogout();
     setAuthSession(null);
     setState(createCleanAppState());
     setIsLocked(false);
@@ -529,6 +418,18 @@ export default function App() {
     handleLogout();
   };
 
+  if (sessionRestoring && !authSession) {
+    return (
+      <div className="min-h-screen flex flex-col items-center justify-center bg-[#090D16] text-white px-6 text-center gap-3">
+        <div className="h-10 w-10 rounded-2xl bg-[#111827] border border-[#C9A86A]/40 flex items-center justify-center">
+          <div className="h-4 w-4 rounded-full border-2 border-[#C9A86A] border-t-transparent animate-spin" />
+        </div>
+        <p className="text-sm font-semibold tracking-wide text-slate-200">ORBE Finanças</p>
+        <p className="text-xs text-slate-400">Restaurando seu cofre local...</p>
+      </div>
+    );
+  }
+
   if (!authSession) {
     const authLang = loadStoredLanguage();
     return (
@@ -549,63 +450,249 @@ export default function App() {
     }));
   };
 
-  const handleAddEntry = (entry: Omit<TransactionEntry, 'id' | 'createdAt'>) => {
-    const newItem: TransactionEntry = {
-      ...entry,
-      id: `ent-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-      createdAt: new Date().toISOString(),
-    };
-    setState((prev) => ({
-      ...prev,
-      entries: [...prev.entries, newItem],
-    }));
+  const handleAddEntry = (
+    entry: Omit<TransactionEntry, 'id' | 'createdAt'>,
+    options?: { cardInstallments?: number }
+  ) => {
+    const nowIso = new Date().toISOString();
+    const newEntryId = `ent-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+
+    setState((prev) => {
+      const matchedRow = prev.rows.find((r) => r.id === entry.rowId);
+      const isIncome = matchedRow?.block === 'income';
+      const isCreditExpense = !isIncome && entry.paymentMethod === 'credit';
+
+      let linkedPurchase: CreditCardPurchase | null = null;
+      if (isCreditExpense && entry.creditCardId) {
+        const installments = Math.min(
+          24,
+          Math.max(1, Math.trunc(options?.cardInstallments ?? entry.installmentTotal ?? 1))
+        );
+        const purchaseDate = `${String(entry.year).padStart(4, '0')}-${String(
+          entry.month + 1
+        ).padStart(2, '0')}-${String(entry.day).padStart(2, '0')}`;
+        linkedPurchase = {
+          id: `cp-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          cardId: entry.creditCardId,
+          description: entry.description || entry.merchant || matchedRow?.name || 'Compra no Cartão',
+          totalAmount: Number(entry.amount.toFixed(2)),
+          installments,
+          purchaseDate,
+          category: matchedRow?.name ?? 'Outros',
+          createdAt: nowIso,
+        };
+      }
+
+      const newItem: TransactionEntry = {
+        ...entry,
+        id: newEntryId,
+        createdAt: nowIso,
+        accountId: isCreditExpense ? 'manual' : entry.accountId,
+        linkedCardPurchaseId: linkedPurchase?.id ?? entry.linkedCardPurchaseId,
+      };
+
+      // Apenas pagamentos à vista (Pix, Débito, Dinheiro, Transferência) já efetivados alteram o saldo da conta bancária.
+      let nextAccounts = prev.accounts;
+      if (
+        !isCreditExpense &&
+        newItem.status === 'paid' &&
+        !isDeduplicatedEntry(newItem) &&
+        newItem.accountId &&
+        newItem.accountId !== 'manual' &&
+        matchedRow
+      ) {
+        const delta =
+          matchedRow.block === 'income' ? newItem.amount : -newItem.amount;
+        nextAccounts = prev.accounts.map((acc) =>
+          acc.id === newItem.accountId &&
+          acc.status === 'active' &&
+          acc.type !== 'Cartão de Crédito'
+            ? {
+                ...acc,
+                balance: Number((acc.balance + delta).toFixed(2)),
+                lastSync: nowIso,
+              }
+            : acc
+        );
+      }
+
+      return {
+        ...prev,
+        accounts: nextAccounts,
+        entries: [...prev.entries, newItem],
+        cardPurchases: linkedPurchase
+          ? [...(prev.cardPurchases ?? []), linkedPurchase]
+          : prev.cardPurchases,
+      };
+    });
   };
 
   const handleUpdateEntry = (id: string, patch: Partial<TransactionEntry>) => {
-    setState((prev) => ({
-      ...prev,
-      entries: prev.entries.map((e) => (e.id === id ? { ...e, ...patch } : e)),
-    }));
+    const nowIso = new Date().toISOString();
+    setState((prev) => {
+      const existing = prev.entries.find((e) => e.id === id);
+      if (!existing) return prev;
+      const updated: TransactionEntry = { ...existing, ...patch };
+      const oldRow = prev.rows.find((r) => r.id === existing.rowId);
+      const newRow = prev.rows.find((r) => r.id === updated.rowId);
+
+      const getBankEffect = (
+        item: TransactionEntry,
+        row: CategoryRow | undefined
+      ): { accountId: string; delta: number } | null => {
+        if (
+          !row ||
+          item.status !== 'paid' ||
+          item.paymentMethod === 'credit' ||
+          isDeduplicatedEntry(item) ||
+          !item.accountId ||
+          item.accountId === 'manual'
+        ) {
+          return null;
+        }
+        return {
+          accountId: item.accountId,
+          delta: row.block === 'income' ? item.amount : -item.amount,
+        };
+      };
+
+      const oldEff = getBankEffect(existing, oldRow);
+      const newEff = getBankEffect(updated, newRow);
+      let nextAccounts = prev.accounts;
+      if (oldEff || newEff) {
+        nextAccounts = prev.accounts.map((acc) => {
+          if (acc.status !== 'active' || acc.type === 'Cartão de Crédito') return acc;
+          let bal = acc.balance;
+          if (oldEff && oldEff.accountId === acc.id) bal -= oldEff.delta;
+          if (newEff && newEff.accountId === acc.id) bal += newEff.delta;
+          if (bal === acc.balance) return acc;
+          return { ...acc, balance: Number(bal.toFixed(2)), lastSync: nowIso };
+        });
+      }
+
+      return {
+        ...prev,
+        accounts: nextAccounts,
+        entries: prev.entries.map((e) => (e.id === id ? updated : e)),
+      };
+    });
   };
 
   const handleDeleteEntry = (id: string) => {
-    const removed = stateRef.current.entries.find((e) => e.id === id);
-    setState((prev) => ({
-      ...prev,
-      entries: prev.entries.filter((e) => e.id !== id),
-    }));
-    if (removed) {
-      triggerUndoToast(`Lançamento "${removed.merchant || removed.description}" removido`, () => {
-        setState((prev) =>
-          prev.entries.some((e) => e.id === removed.id)
-            ? prev
-            : { ...prev, entries: [...prev.entries, removed] }
-        );
-      });
-    }
+    const snapshot = stateRef.current;
+    const removed = snapshot.entries.find((e) => e.id === id);
+    if (!removed) return;
+
+    const removedRow = snapshot.rows.find((r) => r.id === removed.rowId);
+    const linkedPurchase = removed.linkedCardPurchaseId
+      ? (snapshot.cardPurchases ?? []).find((p) => p.id === removed.linkedCardPurchaseId)
+      : undefined;
+
+    const nowIso = new Date().toISOString();
+    const shouldAdjustBank =
+      removed.status === 'paid' &&
+      removed.paymentMethod !== 'credit' &&
+      removed.accountId &&
+      removed.accountId !== 'manual' &&
+      (removed.entryNature === 'invoice_payment' ||
+        (!isDeduplicatedEntry(removed) && Boolean(removedRow)));
+
+    const revertDelta = shouldAdjustBank
+      ? removedRow?.block === 'income'
+        ? -removed.amount
+        : removed.amount
+      : 0;
+
+    setState((prev) => {
+      const nextPaidInvoices =
+        removed.entryNature === 'invoice_payment' && removed.linkedInvoiceKey
+          ? { ...(prev.paidCardInvoices ?? {}), [removed.linkedInvoiceKey]: false }
+          : prev.paidCardInvoices;
+
+      return {
+        ...prev,
+        accounts:
+          revertDelta !== 0
+            ? prev.accounts.map((acc) =>
+                acc.id === removed.accountId &&
+                acc.status === 'active' &&
+                acc.type !== 'Cartão de Crédito'
+                  ? {
+                      ...acc,
+                      balance: Number((acc.balance + revertDelta).toFixed(2)),
+                      lastSync: nowIso,
+                    }
+                  : acc
+              )
+            : prev.accounts,
+        entries: prev.entries.filter((e) => e.id !== id),
+        cardPurchases: linkedPurchase
+          ? (prev.cardPurchases ?? []).filter((p) => p.id !== linkedPurchase.id)
+          : prev.cardPurchases,
+        paidCardInvoices: nextPaidInvoices,
+      };
+    });
+
+    triggerUndoToast(`Lançamento "${removed.merchant || removed.description}" removido`, () => {
+      const undoNow = new Date().toISOString();
+      setState((prev) => ({
+        ...prev,
+        accounts:
+          revertDelta !== 0
+            ? prev.accounts.map((acc) =>
+                acc.id === removed.accountId &&
+                acc.status === 'active' &&
+                acc.type !== 'Cartão de Crédito'
+                  ? {
+                      ...acc,
+                      balance: Number((acc.balance - revertDelta).toFixed(2)),
+                      lastSync: undoNow,
+                    }
+                  : acc
+              )
+            : prev.accounts,
+        entries: prev.entries.some((e) => e.id === removed.id)
+          ? prev.entries
+          : [...prev.entries, removed],
+        cardPurchases:
+          linkedPurchase && !(prev.cardPurchases ?? []).some((p) => p.id === linkedPurchase.id)
+            ? [...(prev.cardPurchases ?? []), linkedPurchase]
+            : prev.cardPurchases,
+        paidCardInvoices:
+          removed.entryNature === 'invoice_payment' && removed.linkedInvoiceKey
+            ? { ...(prev.paidCardInvoices ?? {}), [removed.linkedInvoiceKey]: true }
+            : prev.paidCardInvoices,
+      }));
+    });
   };
 
   const handleDuplicateEntryById = (id: string) => {
     const source = stateRef.current.entries.find((e) => e.id === id);
     if (!source) return;
-    handleAddEntry({
-      rowId: source.rowId,
-      year: source.year,
-      month: source.month,
-      day: source.day,
-      amount: source.amount,
-      description: source.description,
-      merchant: source.merchant,
-      paymentMethod: source.paymentMethod,
-      entryNature: source.entryNature,
-      installments: source.installments,
-      installmentCurrent: source.installmentCurrent,
-      installmentTotal: source.installmentTotal,
-      accountId: source.accountId,
-      source: 'manual',
-      status: source.status,
-      note: source.note,
-    });
+    handleAddEntry(
+      {
+        rowId: source.rowId,
+        year: source.year,
+        month: source.month,
+        day: source.day,
+        amount: source.amount,
+        description: source.description,
+        merchant: source.merchant,
+        paymentMethod: source.paymentMethod,
+        entryNature: source.entryNature,
+        creditCardId: source.creditCardId,
+        installments: source.installments,
+        installmentCurrent: source.installmentCurrent,
+        installmentTotal: source.installmentTotal,
+        accountId: source.accountId,
+        source: 'manual',
+        status: source.status,
+        note: source.note,
+      },
+      source.paymentMethod === 'credit' && source.creditCardId
+        ? { cardInstallments: source.installmentTotal ?? 1 }
+        : undefined
+    );
   };
 
   const handleReplaceCellTotal = (rowId: string, month: number, newTotal: number, note?: string) => {
@@ -954,32 +1041,276 @@ export default function App() {
   };
 
   const handleDeleteCardPurchase = (purchaseId: string) => {
-    const removed = (stateRef.current.cardPurchases ?? []).find((p) => p.id === purchaseId);
+    const snapshot = stateRef.current;
+    const removed = (snapshot.cardPurchases ?? []).find((p) => p.id === purchaseId);
+    const linkedEntries = snapshot.entries.filter((e) => e.linkedCardPurchaseId === purchaseId);
     setState((prev) => ({
       ...prev,
       cardPurchases: (prev.cardPurchases ?? []).filter((p) => p.id !== purchaseId),
+      entries: prev.entries.filter((e) => e.linkedCardPurchaseId !== purchaseId),
     }));
     if (removed) {
       triggerUndoToast(`Compra "${removed.description}" removida`, () => {
-        setState((prev) =>
-          (prev.cardPurchases ?? []).some((p) => p.id === removed.id)
-            ? prev
-            : { ...prev, cardPurchases: [...(prev.cardPurchases ?? []), removed] }
-        );
+        setState((prev) => ({
+          ...prev,
+          cardPurchases: (prev.cardPurchases ?? []).some((p) => p.id === removed.id)
+            ? prev.cardPurchases
+            : [...(prev.cardPurchases ?? []), removed],
+          entries: [
+            ...prev.entries,
+            ...linkedEntries.filter((le) => !prev.entries.some((e) => e.id === le.id)),
+          ],
+        }));
       });
     }
   };
 
-  const handleToggleCardInvoicePaid = (cardId: string, year: number, month: number) => {
+  const handleToggleCardInvoicePaid = (
+    cardId: string,
+    year: number,
+    month: number,
+    paymentAccountId?: string
+  ) => {
     const key = getInvoiceMonthKey(cardId, year, month);
+    const nowIso = new Date().toISOString();
+
     setState((prev) => {
       const current = Boolean(prev.paidCardInvoices?.[key]);
+      const card = (prev.creditCards ?? []).find((c) => c.id === cardId);
+
+      if (!current) {
+        // Marcar fatura como paga: agora sim desconta do saldo em conta / livre
+        const summary = card
+          ? computeCreditCardSummary(
+              card,
+              prev.cardPurchases ?? [],
+              prev.paidCardInvoices ?? {},
+              year,
+              month
+            )
+          : null;
+        const invoiceAmount = Number((summary?.monthInvoiceAmount ?? 0).toFixed(2));
+        const activeBankAccounts = prev.accounts.filter(
+          (a) => a.status === 'active' && a.type !== 'Cartão de Crédito'
+        );
+        const resolvedAccountId =
+          paymentAccountId === 'manual'
+            ? 'manual'
+            : paymentAccountId && activeBankAccounts.some((a) => a.id === paymentAccountId)
+            ? paymentAccountId
+            : activeBankAccounts[0]?.id ?? 'manual';
+
+        const nextAccounts =
+          invoiceAmount > 0 && resolvedAccountId !== 'manual'
+            ? prev.accounts.map((acc) =>
+                acc.id === resolvedAccountId
+                  ? {
+                      ...acc,
+                      balance: Number((acc.balance - invoiceAmount).toFixed(2)),
+                      lastSync: nowIso,
+                    }
+                  : acc
+              )
+            : prev.accounts;
+
+        const invoiceRowId =
+          prev.rows.find((r) => r.id.includes('cartao'))?.id ??
+          prev.rows.find((r) => r.block === 'variable' && !r.hidden)?.id ??
+          prev.rows.find((r) => r.block === 'fixed' && !r.hidden)?.id ??
+          prev.rows[0]?.id ??
+          'var-cartao-credito';
+
+        const paymentEntry: TransactionEntry | null =
+          invoiceAmount > 0 && card
+            ? {
+                id: `ent-inv-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+                rowId: invoiceRowId,
+                year,
+                month,
+                day: Math.min(31, Math.max(1, card.dueDay || 15)),
+                amount: invoiceAmount,
+                description: `Pagamento Fatura ${
+                  card.nickname ? `${card.bankName} · ${card.nickname}` : card.bankName
+                }`,
+                merchant: `Pagamento Fatura ${card.bankName}`,
+                paymentMethod: 'transfer',
+                entryNature: 'invoice_payment',
+                creditCardId: cardId,
+                linkedInvoiceKey: key,
+                accountId: resolvedAccountId,
+                source: 'manual',
+                status: 'paid',
+                createdAt: nowIso,
+              }
+            : null;
+
+        return {
+          ...prev,
+          accounts: nextAccounts,
+          entries: paymentEntry
+            ? [...prev.entries.filter((e) => e.linkedInvoiceKey !== key), paymentEntry]
+            : prev.entries,
+          paidCardInvoices: {
+            ...(prev.paidCardInvoices ?? {}),
+            [key]: true,
+          },
+        };
+      }
+
+      // Reabrir fatura paga: estorna o pagamento da fatura para a conta original
+      const existingPayments = prev.entries.filter((e) => e.linkedInvoiceKey === key);
+      let nextAccounts = prev.accounts;
+      if (existingPayments.length > 0) {
+        nextAccounts = prev.accounts.map((acc) => {
+          if (acc.status !== 'active' || acc.type === 'Cartão de Crédito') return acc;
+          const refund = existingPayments
+            .filter((p) => p.status === 'paid' && p.accountId === acc.id)
+            .reduce((s, p) => s + p.amount, 0);
+          if (refund <= 0) return acc;
+          return {
+            ...acc,
+            balance: Number((acc.balance + refund).toFixed(2)),
+            lastSync: nowIso,
+          };
+        });
+      }
+
       return {
         ...prev,
+        accounts: nextAccounts,
+        entries: prev.entries.filter((e) => e.linkedInvoiceKey !== key),
         paidCardInvoices: {
           ...(prev.paidCardInvoices ?? {}),
-          [key]: !current,
+          [key]: false,
         },
+      };
+    });
+  };
+
+  // Caixinhas (Reservas separadas estilo Nubank: Guardar / Resgatar)
+  const handleCreateCaixinha = (payload: {
+    name: string;
+    targetAmount?: number;
+    color?: string;
+  }) => {
+    const newBox: CaixinhaBox = {
+      id: `cx-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      name: payload.name.trim(),
+      balance: 0,
+      targetAmount:
+        payload.targetAmount && payload.targetAmount > 0
+          ? Number(payload.targetAmount.toFixed(2))
+          : undefined,
+      color: payload.color || '#820AD1',
+      createdAt: new Date().toISOString(),
+    };
+    setState((prev) => ({
+      ...prev,
+      caixinhas: [...(prev.caixinhas ?? []), newBox],
+    }));
+  };
+
+  const handleDeleteCaixinha = (caixinhaId: string) => {
+    const snapshot = stateRef.current;
+    const removedBox = (snapshot.caixinhas ?? []).find((c) => c.id === caixinhaId);
+    if (!removedBox) return;
+    const removedMovements = (snapshot.caixinhaMovements ?? []).filter(
+      (m) => m.caixinhaId === caixinhaId
+    );
+    setState((prev) => {
+      const nextMigratedIds = new Set(prev.migratedLegacySavingsRowIds ?? []);
+      if (removedBox.migratedFromRowId) {
+        nextMigratedIds.add(removedBox.migratedFromRowId);
+      }
+      return {
+        ...prev,
+        caixinhas: (prev.caixinhas ?? []).filter((c) => c.id !== caixinhaId),
+        caixinhaMovements: (prev.caixinhaMovements ?? []).filter(
+          (m) => m.caixinhaId !== caixinhaId
+        ),
+        migratedLegacySavingsRowIds: Array.from(nextMigratedIds),
+      };
+    });
+    triggerUndoToast(`Caixinha "${removedBox.name}" excluída`, () => {
+      setState((prev) => ({
+        ...prev,
+        caixinhas: (prev.caixinhas ?? []).some((c) => c.id === removedBox.id)
+          ? prev.caixinhas
+          : [...(prev.caixinhas ?? []), removedBox],
+        caixinhaMovements: [
+          ...(prev.caixinhaMovements ?? []),
+          ...removedMovements.filter(
+            (rm) => !(prev.caixinhaMovements ?? []).some((m) => m.id === rm.id)
+          ),
+        ],
+      }));
+    });
+  };
+
+  const handleMoveCaixinha = (payload: {
+    caixinhaId: string;
+    type: 'deposit' | 'withdraw';
+    amount: number;
+    accountId?: string;
+    note?: string;
+  }) => {
+    const nowIso = new Date().toISOString();
+    setState((prev) => {
+      const box = (prev.caixinhas ?? []).find((c) => c.id === payload.caixinhaId);
+      if (!box) return prev;
+      const rawAmount = Number(payload.amount);
+      if (!Number.isFinite(rawAmount) || rawAmount <= 0) return prev;
+      const clampedAmount =
+        payload.type === 'withdraw'
+          ? Math.min(box.balance, Number(rawAmount.toFixed(2)))
+          : Number(rawAmount.toFixed(2));
+      if (clampedAmount <= 0) return prev;
+
+      const deltaAccount = payload.type === 'deposit' ? -clampedAmount : clampedAmount;
+      const targetAccId = payload.accountId || 'manual';
+
+      const nextAccounts =
+        targetAccId !== 'manual'
+          ? prev.accounts.map((acc) =>
+              acc.id === targetAccId &&
+              acc.status === 'active' &&
+              acc.type !== 'Cartão de Crédito'
+                ? {
+                    ...acc,
+                    balance: Number((acc.balance + deltaAccount).toFixed(2)),
+                    lastSync: nowIso,
+                  }
+                : acc
+            )
+          : prev.accounts;
+
+      const nextCaixinhas = (prev.caixinhas ?? []).map((c) => {
+        if (c.id !== box.id) return c;
+        const nextBal =
+          payload.type === 'deposit'
+            ? c.balance + clampedAmount
+            : Math.max(0, c.balance - clampedAmount);
+        return { ...c, balance: Number(nextBal.toFixed(2)) };
+      });
+
+      const movement: CaixinhaMovement = {
+        id: `cxm-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        caixinhaId: box.id,
+        type: payload.type,
+        amount: clampedAmount,
+        year: prev.settings.activeYear,
+        month: Math.min(11, Math.max(0, Math.trunc(prev.settings.focusMonth ?? 0))),
+        day: new Date().getDate(),
+        accountId: targetAccId,
+        note: payload.note,
+        createdAt: nowIso,
+      };
+
+      return {
+        ...prev,
+        accounts: nextAccounts,
+        caixinhas: nextCaixinhas,
+        caixinhaMovements: [...(prev.caixinhaMovements ?? []), movement],
       };
     });
   };
@@ -1315,6 +1646,9 @@ export default function App() {
                   creditCards={state.creditCards ?? []}
                   cardPurchases={state.cardPurchases ?? []}
                   paidCardInvoices={state.paidCardInvoices ?? {}}
+                  caixinhas={state.caixinhas ?? []}
+                  caixinhaMovements={state.caixinhaMovements ?? []}
+                  migratedLegacySavingsRowIds={state.migratedLegacySavingsRowIds ?? []}
                   goals={state.goals}
                   recurringBills={state.recurringBills ?? []}
                   totals={totals}
@@ -1330,6 +1664,9 @@ export default function App() {
                   onAddRecurringBill={handleAddRecurringBill}
                   onUpdateRecurringBill={handleUpdateRecurringBill}
                   onDeleteRecurringBill={handleDeleteRecurringBill}
+                  onCreateCaixinha={handleCreateCaixinha}
+                  onDeleteCaixinha={handleDeleteCaixinha}
+                  onMoveCaixinha={handleMoveCaixinha}
                   onOpenGoalSettings={() => {
                     setSettingsSubTab('goals');
                     setActiveTab('settings');
@@ -1370,6 +1707,7 @@ export default function App() {
                   cards={state.creditCards ?? []}
                   purchases={state.cardPurchases ?? []}
                   paidCardInvoices={state.paidCardInvoices ?? {}}
+                  accounts={state.accounts}
                   settings={state.settings}
                   openNewPurchaseTrigger={cardPurchaseTrigger}
                   onUpdateSettings={updateSettings}
@@ -1549,6 +1887,7 @@ export default function App() {
         isOpen={newEntryModalOpen}
         rows={state.rows}
         accounts={state.accounts}
+        creditCards={state.creditCards ?? []}
         activeYear={state.settings.activeYear}
         defaultMonth={state.settings.focusMonth ?? 10}
         initialFlowType={newEntryFlowType}
@@ -1560,6 +1899,10 @@ export default function App() {
         }}
         onAddEntry={handleAddEntry}
         onAddRow={handleAddRow}
+        onOpenCardsHub={() => {
+          setNewEntryModalOpen(false);
+          setActiveTab('cards');
+        }}
       />
 
       <LockScreenModal

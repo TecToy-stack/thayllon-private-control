@@ -15,6 +15,7 @@ import {
 } from 'lucide-react';
 import {
   AppSettings,
+  BankAccount,
   CreditCardAccount,
   CreditCardPurchase,
 } from '../types/finance';
@@ -35,6 +36,7 @@ interface CreditCardsViewProps {
   cards: CreditCardAccount[];
   purchases: CreditCardPurchase[];
   paidCardInvoices: Record<string, boolean>;
+  accounts?: BankAccount[];
   settings: AppSettings;
   openNewPurchaseTrigger?: number;
   onUpdateSettings: (patch: Partial<AppSettings>) => void;
@@ -44,7 +46,12 @@ interface CreditCardsViewProps {
   onAddPurchase: (purchase: Omit<CreditCardPurchase, 'id' | 'createdAt'>) => void;
   onUpdatePurchase: (purchaseId: string, patch: Partial<CreditCardPurchase>) => void;
   onDeletePurchase: (purchaseId: string) => void;
-  onToggleInvoicePaid: (cardId: string, year: number, month: number) => void;
+  onToggleInvoicePaid: (
+    cardId: string,
+    year: number,
+    month: number,
+    paymentAccountId?: string
+  ) => void;
 }
 
 const DEFAULT_BANK = BRAZILIAN_BANKS.find((b) => b.id === 'nubank') ?? BRAZILIAN_BANKS[0];
@@ -53,6 +60,7 @@ export const CreditCardsView: React.FC<CreditCardsViewProps> = ({
   cards,
   purchases,
   paidCardInvoices,
+  accounts = [],
   settings,
   openNewPurchaseTrigger = 0,
   onUpdateSettings,
@@ -95,6 +103,18 @@ export const CreditCardsView: React.FC<CreditCardsViewProps> = ({
   const [purchaseInstallments, setPurchaseInstallments] = useState('1');
   const [purchaseDate, setPurchaseDate] = useState(() => new Date().toISOString().slice(0, 10));
   const [purchaseCategory, setPurchaseCategory] = useState<string>(CARD_PURCHASE_CATEGORIES[0]);
+
+  // Pay Invoice Account Picker Modal
+  const activeBankAccounts = useMemo(
+    () => accounts.filter((a) => a.status === 'active' && a.type !== 'Cartão de Crédito'),
+    [accounts]
+  );
+  const [payInvoiceTarget, setPayInvoiceTarget] = useState<{
+    cardId: string;
+    cardLabel: string;
+    amount: number;
+  } | null>(null);
+  const [payAccountId, setPayAccountId] = useState<string>('manual');
 
   useEffect(() => {
     if (openNewPurchaseTrigger > 0) {
@@ -698,7 +718,27 @@ export const CreditCardsView: React.FC<CreditCardsViewProps> = ({
 
                     <button
                       type="button"
-                      onClick={() => onToggleInvoicePaid(card.id, activeYear, focusMonth)}
+                      onClick={() => {
+                        if (summary.monthInvoicePaid) {
+                          onToggleInvoicePaid(card.id, activeYear, focusMonth);
+                          return;
+                        }
+                        if (activeBankAccounts.length > 1 && summary.monthInvoiceAmount > 0) {
+                          setPayAccountId(activeBankAccounts[0].id);
+                          setPayInvoiceTarget({
+                            cardId: card.id,
+                            cardLabel: card.nickname ? `${card.bankName} · ${card.nickname}` : card.bankName,
+                            amount: summary.monthInvoiceAmount,
+                          });
+                          return;
+                        }
+                        onToggleInvoicePaid(
+                          card.id,
+                          activeYear,
+                          focusMonth,
+                          activeBankAccounts[0]?.id ?? 'manual'
+                        );
+                      }}
                       className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold transition-colors whitespace-nowrap ${
                         summary.monthInvoicePaid
                           ? 'bg-emerald-50 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-500/30'
@@ -1185,6 +1225,81 @@ export const CreditCardsView: React.FC<CreditCardsViewProps> = ({
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* Modal: Escolher Conta para Pagamento de Fatura */}
+      {payInvoiceTarget && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-3 pt-safe-screen pb-safe-nav overflow-y-auto">
+          <div
+            className="fixed inset-0 bg-black/50 backdrop-blur-xs"
+            onClick={() => setPayInvoiceTarget(null)}
+          />
+          <div className="relative z-10 w-full max-w-sm rounded-2xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-white/[0.1] shadow-2xl p-5 space-y-4">
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="text-sm font-semibold text-slate-900 dark:text-white truncate">
+                Pagar Fatura · {payInvoiceTarget.cardLabel}
+              </h3>
+              <button
+                type="button"
+                onClick={() => setPayInvoiceTarget(null)}
+                className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-100 dark:hover:bg-white/5"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="p-3 rounded-xl bg-blue-50 dark:bg-blue-950/30 border border-blue-200 dark:border-blue-500/30 flex items-center justify-between text-xs">
+              <span className="text-blue-800 dark:text-blue-200 font-medium">
+                Valor da fatura ({formatMonthYearShort(activeYear, focusMonth)}):
+              </span>
+              <strong className="font-mono tabular-nums text-blue-900 dark:text-blue-100">
+                {formatBRL(payInvoiceTarget.amount, privacyMode)}
+              </strong>
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
+                Qual conta fará o pagamento?
+              </label>
+              <select
+                value={payAccountId}
+                onChange={(e) => setPayAccountId(e.target.value)}
+                className="w-full px-3 py-2.5 rounded-xl text-xs bg-slate-50 dark:bg-[#0D1320] border border-slate-200 dark:border-white/[0.1] text-slate-900 dark:text-white"
+              >
+                {activeBankAccounts.map((acc) => (
+                  <option key={acc.id} value={acc.id}>
+                    {acc.institution} ({formatBRL(acc.balance, privacyMode)})
+                  </option>
+                ))}
+                <option value="manual">Saldo livre manual (sem alterar conta)</option>
+              </select>
+              <p className="mt-1.5 text-[11px] text-slate-500 dark:text-slate-400 leading-snug">
+                O valor da fatura será descontado do saldo em conta somente agora na confirmação do pagamento.
+              </p>
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setPayInvoiceTarget(null)}
+                className="px-4 py-2 rounded-xl text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-white/5"
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  onToggleInvoicePaid(payInvoiceTarget.cardId, activeYear, focusMonth, payAccountId);
+                  setPayInvoiceTarget(null);
+                }}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-semibold bg-blue-600 text-white hover:bg-blue-700"
+              >
+                <CheckCircle2 className="h-3.5 w-3.5" />
+                <span>Confirmar Pagamento</span>
+              </button>
+            </div>
           </div>
         </div>
       )}

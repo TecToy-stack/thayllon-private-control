@@ -31,8 +31,10 @@ import {
   Calendar,
   ChevronDown,
   ChevronUp,
+  Copy,
   Smartphone,
   Repeat,
+  X,
 } from 'lucide-react';
 import {
   AlertItem,
@@ -87,9 +89,12 @@ import {
 import {
   AutoBackupSnapshot,
   AutoBackupStatus,
+  buildBackupFilename,
+  buildSanitizedBackupPayload,
   exportVaultBackupJSON,
   listAutoBackupSnapshots,
   parseBackupSnapshotState,
+  triggerJsonBlobDownload,
 } from '../utils/backup';
 import {
   AppPermissionKind,
@@ -225,7 +230,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [dataFeedback, setDataFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(
     null
   );
+  const [jsonExportModal, setJsonExportModal] = useState<{
+    filename: string;
+    jsonString: string;
+    reason: 'fallback' | 'preview';
+  } | null>(null);
+  const [jsonCopyDone, setJsonCopyDone] = useState(false);
   const jsonFileInputRef = useRef<HTMLInputElement | null>(null);
+  const jsonTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const goalsSectionRef = useRef<HTMLDivElement | null>(null);
 
   // Security / PIN / Biometry / KYC states
@@ -714,6 +726,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
   const handleRestoreFromParsedState = (candidate: Partial<AppState>, label: string) => {
     onImportBackup({
+      schemaVersion: candidate.schemaVersion,
       rows: Array.isArray(candidate.rows) ? candidate.rows : state.rows,
       entries: Array.isArray(candidate.entries) ? candidate.entries : [],
       accounts: Array.isArray(candidate.accounts) ? candidate.accounts : [],
@@ -723,6 +736,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         candidate.paidCardInvoices && typeof candidate.paidCardInvoices === 'object'
           ? candidate.paidCardInvoices
           : {},
+      caixinhas: Array.isArray(candidate.caixinhas) ? candidate.caixinhas : undefined,
+      caixinhaMovements: Array.isArray(candidate.caixinhaMovements)
+        ? candidate.caixinhaMovements
+        : [],
+      migratedLegacySavingsRowIds: Array.isArray(candidate.migratedLegacySavingsRowIds)
+        ? candidate.migratedLegacySavingsRowIds
+        : undefined,
       rules: Array.isArray(candidate.rules) ? candidate.rules : state.rules,
       goals: Array.isArray(candidate.goals) ? candidate.goals : [],
       recurringBills: Array.isArray(candidate.recurringBills) ? candidate.recurringBills : [],
@@ -1618,16 +1638,67 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               <button
                 type="button"
                 onClick={() => {
-                  const res = exportVaultBackupJSON(state, profile);
-                  setDataFeedback({
-                    type: 'ok',
-                    text: `Arquivo de backup "${res.filename}" exportado sem dados sensíveis.`,
-                  });
+                  try {
+                    const res = exportVaultBackupJSON(state, profile);
+                    setJsonCopyDone(false);
+                    if (!res.downloadTriggered || res.inIframe) {
+                      setJsonExportModal({
+                        filename: res.filename,
+                        jsonString: res.jsonString,
+                        reason: 'fallback',
+                      });
+                    }
+                    setDataFeedback({
+                      type: res.downloadTriggered ? 'ok' : 'err',
+                      text: res.downloadTriggered
+                        ? `Arquivo de backup "${res.filename}" gerado. Caso o navegador bloqueie o download, copie o JSON na janela aberta.`
+                        : res.errorMessage ||
+                          `Download automático indisponível. Copie o backup "${res.filename}" na janela exibida.`,
+                    });
+                  } catch {
+                    const filename = buildBackupFilename(new Date());
+                    const jsonString = JSON.stringify(
+                      buildSanitizedBackupPayload(state, profile),
+                      null,
+                      2
+                    );
+                    setJsonCopyDone(false);
+                    setJsonExportModal({ filename, jsonString, reason: 'fallback' });
+                    setDataFeedback({
+                      type: 'err',
+                      text: 'Não foi possível iniciar o download direto. Copie o JSON gerado manualmente.',
+                    });
+                  }
                 }}
                 className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-4 py-2.5 min-h-[42px] rounded-lg text-xs font-semibold bg-slate-900 dark:bg-[#C9A86A] text-white dark:text-[#090D16] hover:opacity-90 text-center sm:whitespace-nowrap shrink-0"
               >
                 <Download className="h-3.5 w-3.5 shrink-0" />
                 <span>Exportar Backup (.json)</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  try {
+                    const filename = buildBackupFilename(new Date());
+                    const jsonString = JSON.stringify(
+                      buildSanitizedBackupPayload(state, profile),
+                      null,
+                      2
+                    );
+                    setJsonCopyDone(false);
+                    setJsonExportModal({ filename, jsonString, reason: 'preview' });
+                  } catch {
+                    setDataFeedback({
+                      type: 'err',
+                      text: 'Erro ao montar a visualização do backup JSON.',
+                    });
+                  }
+                }}
+                className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-4 py-2.5 min-h-[42px] rounded-lg text-xs font-medium bg-blue-50 dark:bg-blue-500/15 text-blue-700 dark:text-blue-300 border border-blue-200 dark:border-blue-500/30 hover:opacity-90 text-center sm:whitespace-nowrap shrink-0"
+              >
+                <Copy className="h-3.5 w-3.5 shrink-0" />
+                <span>Ver / copiar JSON</span>
               </button>
 
               <button
@@ -2787,6 +2858,98 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </div>
             <div className="text-[11px] text-slate-500 dark:text-slate-400 leading-snug break-words sm:text-right">
               Atualização por cima preserva conta, PIN e dados locais.
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal: Backup JSON Copiável (Fallback de download / visualização direta) */}
+      {jsonExportModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-3 pt-safe-screen pb-safe-nav overflow-y-auto">
+          <div
+            className="fixed inset-0 bg-black/60 backdrop-blur-xs"
+            onClick={() => setJsonExportModal(null)}
+          />
+          <div className="relative z-10 w-full max-w-xl rounded-2xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-white/[0.1] shadow-2xl p-4 sm:p-5 space-y-3.5 max-h-[calc(100dvh-env(safe-area-inset-top,0px)-env(safe-area-inset-bottom,0px)-1.5rem)] flex flex-col">
+            <div className="flex items-start justify-between gap-3">
+              <div className="min-w-0">
+                <h3 className="text-sm font-semibold text-slate-900 dark:text-white break-words">
+                  Backup JSON · {jsonExportModal.filename}
+                </h3>
+                <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400 leading-snug">
+                  {jsonExportModal.reason === 'fallback'
+                    ? 'Se o navegador ou ambiente bloquear o download automático, copie o JSON abaixo e salve em um arquivo .json.'
+                    : 'Você pode copiar o conteúdo JSON completo ou tentar o download do arquivo.'}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setJsonExportModal(null)}
+                className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-100 dark:hover:bg-white/5 shrink-0"
+                aria-label="Fechar"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <textarea
+              ref={jsonTextareaRef}
+              readOnly
+              value={jsonExportModal.jsonString}
+              rows={12}
+              onFocus={(e) => e.currentTarget.select()}
+              className="w-full flex-1 min-h-[200px] p-3 rounded-xl font-mono text-[11px] leading-relaxed bg-slate-50 dark:bg-[#0D1320] border border-slate-200 dark:border-white/[0.1] text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-blue-500/40"
+            />
+
+            <div className="flex flex-col sm:flex-row sm:items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  const res = triggerJsonBlobDownload(
+                    jsonExportModal.jsonString,
+                    jsonExportModal.filename
+                  );
+                  if (!res.ok && res.errorMessage) {
+                    setDataFeedback({ type: 'err', text: res.errorMessage });
+                  }
+                }}
+                className="w-full sm:w-auto inline-flex items-center justify-center gap-1.5 px-3.5 py-2.5 rounded-xl text-xs font-medium bg-slate-100 dark:bg-[#1A2234] text-slate-800 dark:text-slate-200 border border-slate-200 dark:border-white/[0.08]"
+              >
+                <Download className="h-3.5 w-3.5" />
+                <span>Baixar arquivo (.json)</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={async () => {
+                  let copied = false;
+                  try {
+                    if (navigator.clipboard?.writeText) {
+                      await navigator.clipboard.writeText(jsonExportModal.jsonString);
+                      copied = true;
+                    }
+                  } catch {
+                    copied = false;
+                  }
+                  if (!copied && jsonTextareaRef.current) {
+                    try {
+                      jsonTextareaRef.current.focus();
+                      jsonTextareaRef.current.select();
+                      copied = document.execCommand('copy');
+                    } catch {
+                      copied = false;
+                    }
+                  }
+                  if (copied) {
+                    setJsonCopyDone(true);
+                    window.setTimeout(() => setJsonCopyDone(false), 2500);
+                  }
+                }}
+                className="w-full sm:w-auto inline-flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-xl text-xs font-semibold bg-blue-600 hover:bg-blue-700 text-white"
+              >
+                {jsonCopyDone ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+                <span>{jsonCopyDone ? 'JSON Copiado!' : 'Copiar JSON'}</span>
+              </button>
             </div>
           </div>
         </div>

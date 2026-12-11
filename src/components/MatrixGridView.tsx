@@ -29,6 +29,8 @@ import {
   AppSettings,
   BankAccount,
   BlockType,
+  CaixinhaBox,
+  CaixinhaMovement,
   CategoryRow,
   CreditCardAccount,
   CreditCardPurchase,
@@ -42,10 +44,12 @@ import {
   MonthComparisonStrip,
 } from './DailyControlWidgets';
 import { MonthlyBudgetHero } from './MonthlyBudgetHero';
+import { CaixinhasPanel } from './CaixinhasPanel';
 import { CreditCardPieChart } from './CreditCardPieChart';
 import {
   computeContinuousCarryoverAndSavings,
   computeGoalProgress,
+  computeMonthlyBudgetForecast,
   computeMonthSpotlight,
   formatBRL,
   formatCompactDay,
@@ -75,6 +79,9 @@ interface MatrixGridViewProps {
   creditCards: CreditCardAccount[];
   cardPurchases: CreditCardPurchase[];
   paidCardInvoices: Record<string, boolean>;
+  caixinhas?: CaixinhaBox[];
+  caixinhaMovements?: CaixinhaMovement[];
+  migratedLegacySavingsRowIds?: string[];
   goals: SavingsGoal[];
   recurringBills: RecurringBill[];
   totals: MatrixTotals;
@@ -90,6 +97,15 @@ interface MatrixGridViewProps {
   onAddRecurringBill: (bill: Omit<RecurringBill, 'id' | 'createdAt'>) => void;
   onUpdateRecurringBill: (id: string, patch: Partial<RecurringBill>) => void;
   onDeleteRecurringBill: (id: string) => void;
+  onCreateCaixinha?: (payload: { name: string; targetAmount?: number; color?: string }) => void;
+  onDeleteCaixinha?: (id: string) => void;
+  onMoveCaixinha?: (payload: {
+    caixinhaId: string;
+    type: 'deposit' | 'withdraw';
+    amount: number;
+    accountId?: string;
+    note?: string;
+  }) => void;
   onOpenGoalSettings: () => void;
   onOpenAccountsHub: () => void;
   onOpenCardsHub: () => void;
@@ -106,6 +122,9 @@ export const MatrixGridView: React.FC<MatrixGridViewProps> = ({
   creditCards,
   cardPurchases,
   paidCardInvoices,
+  caixinhas = [],
+  caixinhaMovements = [],
+  migratedLegacySavingsRowIds = [],
   goals,
   recurringBills,
   totals,
@@ -121,6 +140,9 @@ export const MatrixGridView: React.FC<MatrixGridViewProps> = ({
   onAddRecurringBill,
   onUpdateRecurringBill,
   onDeleteRecurringBill,
+  onCreateCaixinha,
+  onDeleteCaixinha,
+  onMoveCaixinha,
   onOpenGoalSettings,
   onOpenAccountsHub,
   onOpenCardsHub,
@@ -189,23 +211,64 @@ export const MatrixGridView: React.FC<MatrixGridViewProps> = ({
     [accounts]
   );
 
-  const accountBalanceTotal = useMemo(
-    () => activeBankAccounts.reduce((sum, a) => sum + a.balance, 0),
-    [activeBankAccounts]
-  );
-
   const continuousSummary = useMemo(
-    () => computeContinuousCarryoverAndSavings(rows, entries, activeYear, focusMonth),
-    [rows, entries, activeYear, focusMonth]
+    () =>
+      computeContinuousCarryoverAndSavings(
+        rows,
+        entries,
+        activeYear,
+        focusMonth,
+        caixinhas,
+        caixinhaMovements,
+        migratedLegacySavingsRowIds
+      ),
+    [rows, entries, activeYear, focusMonth, caixinhas, caixinhaMovements, migratedLegacySavingsRowIds]
   );
-  const previousMonthCarryover = continuousSummary.previousMonthCarryover;
 
-  const displayAccountBalance =
-    activeBankAccounts.length > 0
-      ? accountBalanceTotal
-      : Number((spotlight.result - spotlight.savings + previousMonthCarryover).toFixed(2));
+  const forecast = useMemo(
+    () =>
+      computeMonthlyBudgetForecast({
+        rows,
+        entries,
+        accounts,
+        recurringBills,
+        creditCards,
+        cardPurchases,
+        paidCardInvoices,
+        caixinhas,
+        caixinhaMovements,
+        migratedLegacySavingsRowIds,
+        totals,
+        year: activeYear,
+        focusMonth,
+      }),
+    [
+      rows,
+      entries,
+      accounts,
+      recurringBills,
+      creditCards,
+      cardPurchases,
+      paidCardInvoices,
+      caixinhas,
+      caixinhaMovements,
+      migratedLegacySavingsRowIds,
+      totals,
+      activeYear,
+      focusMonth,
+    ]
+  );
+
+  const previousMonthCarryover = continuousSummary.previousMonthCarryover;
+  const displayAccountBalance = forecast.availableCashWithCarryover;
   const displayMonthInvoice =
     creditCards.length > 0 ? cardsOverview.monthTotalInvoice : spotlight.totalCardInvoices;
+  const legacySavingsOnly = Number(
+    Math.max(
+      0,
+      continuousSummary.isolatedSavingsTotal - forecast.caixinhasTotalBalance
+    ).toFixed(2)
+  );
 
   const filteredFeed = useMemo(() => {
     const q = deferredFeedSearch.trim().toLowerCase();
@@ -600,6 +663,9 @@ export const MatrixGridView: React.FC<MatrixGridViewProps> = ({
         creditCards={creditCards}
         cardPurchases={cardPurchases}
         paidCardInvoices={paidCardInvoices}
+        caixinhas={caixinhas}
+        caixinhaMovements={caixinhaMovements}
+        migratedLegacySavingsRowIds={migratedLegacySavingsRowIds}
         totals={totals}
         settings={settings}
         onUpdateSettings={onUpdateSettings}
@@ -607,6 +673,21 @@ export const MatrixGridView: React.FC<MatrixGridViewProps> = ({
           dailyControlRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })
         }
       />
+
+      {/* ==================== 0C. CAIXINHAS ESTILO NUBANK (GUARDAR / RESGATAR) ==================== */}
+      {onCreateCaixinha && onDeleteCaixinha && onMoveCaixinha && (
+        <CaixinhasPanel
+          caixinhas={caixinhas}
+          caixinhaMovements={caixinhaMovements}
+          accounts={accounts}
+          availableCashWithCarryover={displayAccountBalance}
+          legacySavingsTotal={legacySavingsOnly}
+          privacyMode={privacyMode}
+          onCreateCaixinha={onCreateCaixinha}
+          onDeleteCaixinha={onDeleteCaixinha}
+          onMoveCaixinha={onMoveCaixinha}
+        />
+      )}
 
       {/* ==================== 1. PAINEL PRINCIPAL: CAIXINHA, CARTÕES & EXTRATO DO MÊS ==================== */}
       <section className="rounded-2xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-white/[0.08] overflow-hidden">
@@ -699,7 +780,7 @@ export const MatrixGridView: React.FC<MatrixGridViewProps> = ({
         <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 divide-y sm:divide-y-0 sm:divide-x divide-slate-200 dark:divide-white/[0.07] border-b border-slate-200 dark:border-white/[0.08]">
           <div className="p-5">
             <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
-              Saldo Disponível no Mês
+              Livre c/ Saldo Anterior ({monthNamesShort[focusMonth]})
             </div>
             <div
               className={`mt-1.5 text-2xl font-semibold font-mono tabular-nums ${
@@ -711,7 +792,7 @@ export const MatrixGridView: React.FC<MatrixGridViewProps> = ({
               {formatBRL(displayAccountBalance, privacyMode, true)}
             </div>
             <div className="mt-1 text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
-              Entradas {formatBRL(spotlight.income, privacyMode)} · Saídas {formatBRL(spotlight.totalExpense, privacyMode)}
+              Entradas {formatBRL(spotlight.income, privacyMode)} · À vista {formatBRL(forecast.spotExpenseInMonth, privacyMode)}
             </div>
             {previousMonthCarryover !== 0 && (
               <div className="mt-0.5 text-[10px] font-mono tabular-nums text-blue-600 dark:text-blue-400 truncate">
@@ -723,7 +804,7 @@ export const MatrixGridView: React.FC<MatrixGridViewProps> = ({
           <div className="p-5">
             <div className="flex items-center justify-between">
               <span className="text-xs font-medium text-slate-500 dark:text-slate-400">
-                Caixinha (Guardado)
+                Caixinhas (Guardado)
               </span>
               <PiggyBank className="h-4 w-4 text-blue-600 dark:text-blue-400" />
             </div>
@@ -731,7 +812,7 @@ export const MatrixGridView: React.FC<MatrixGridViewProps> = ({
               {formatBRL(continuousSummary.isolatedSavingsTotal, privacyMode)}
             </div>
             <div className="mt-1 text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400 truncate">
-              Em {monthNamesShort[focusMonth]}: {formatBRL(spotlight.savings, privacyMode)} · Isolado dos gastos
+              {caixinhas.length} caixinha{caixinhas.length === 1 ? '' : 's'} · Isolado dos gastos
             </div>
           </div>
 

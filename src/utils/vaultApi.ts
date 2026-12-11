@@ -8,14 +8,19 @@ import {
 import { cleanCPF, isValidCPF, maskCPF } from './cpf';
 import { createCleanAppState } from '../data/initialData';
 import {
+  clearActiveSessionPointer,
+  loadActiveSessionPointer,
   loadRememberedCpf,
+  markExplicitLogout,
   rehydrateIdentityFromIdb,
+  saveActiveSessionPointer,
   saveCadastralDraft,
   saveRememberedCpf,
   saveRememberedUsername,
   safeLocalStorageGet,
   safeLocalStorageKeys,
   safeLocalStorageSet,
+  wasExplicitlyLoggedOut,
 } from './localVault';
 import {
   getLocalBiometricHandle,
@@ -28,6 +33,11 @@ import {
   RecoverableDeviceBackupInfo,
 } from './backup';
 import { loadNativeVaultMirror, saveNativeVaultMirror } from './permissions';
+import {
+  CURRENT_APP_SCHEMA_VERSION,
+  migrateAppStateRetroactively,
+  readLegacyV1RawStateIfPresent,
+} from './stateMigration';
 
 function getConfiguredApiBase(): string {
   try {
@@ -80,6 +90,7 @@ const NATIVE_MIRROR_VAULT_KEY = 'orbe_vault_mirror_v1';
 const NATIVE_MIRROR_VAULT_PREFIX = 'orbe_vault_mirror_';
 const NATIVE_MIRROR_ACCOUNT_KEY = 'orbe_remembered_account_v1';
 const NATIVE_MIRROR_BIO_PREFIX = 'orbe_bio_mirror_';
+const NATIVE_MIRROR_ACTIVE_SESSION_KEY = 'orbe_active_session_v1';
 
 interface OfflineVaultRecord {
   cpfId: string;
@@ -247,6 +258,50 @@ async function restoreBiometricHandleAcrossLayers(
   return null;
 }
 
+async function finalizeLoadedVaultRecord(
+  record: OfflineVaultRecord,
+  options: { skipNativeMirror?: boolean; forcePersist?: boolean } = {}
+): Promise<OfflineVaultRecord> {
+  if (
+    record.rememberedCpfDigits &&
+    isValidCPF(record.rememberedCpfDigits) &&
+    !loadRememberedCpf()
+  ) {
+    saveRememberedCpf(record.rememberedCpfDigits);
+  }
+  if (record.biometric.enabled) {
+    void restoreBiometricHandleAcrossLayers(record.cpfId, record.biometricHandle);
+  }
+
+  let sourceState: Partial<AppState> | null | undefined = record.appState;
+  const currentEntriesCount = Array.isArray(sourceState?.entries) ? sourceState.entries.length : 0;
+  if (!sourceState?.schemaVersion && currentEntriesCount === 0) {
+    const legacyV1 = readLegacyV1RawStateIfPresent();
+    if (legacyV1 && Array.isArray(legacyV1.entries) && legacyV1.entries.length > 0) {
+      sourceState = {
+        ...legacyV1,
+        settings: sourceState?.settings
+          ? { ...(legacyV1.settings ?? {}), ...sourceState.settings }
+          : legacyV1.settings,
+      };
+    }
+  }
+
+  const needsMigration =
+    !record.appState ||
+    record.appState.schemaVersion !== CURRENT_APP_SCHEMA_VERSION ||
+    sourceState !== record.appState;
+
+  if (needsMigration) {
+    record.appState = migrateAppStateRetroactively(sourceState);
+    await writeOfflineVault(record, { skipNativeMirror: Boolean(options.skipNativeMirror) });
+  } else if (options.forcePersist) {
+    await writeOfflineVault(record, { skipNativeMirror: Boolean(options.skipNativeMirror) });
+  }
+
+  return record;
+}
+
 async function readOfflineVault(cpfId: string): Promise<OfflineVaultRecord | null> {
   // 1. Camada primária: IndexedDB
   const db = await openOfflineDB();
@@ -259,13 +314,7 @@ async function readOfflineVault(cpfId: string): Promise<OfflineVaultRecord | nul
         req.onerror = () => resolve(null);
       });
       if (rec) {
-        if (rec.rememberedCpfDigits && isValidCPF(rec.rememberedCpfDigits) && !loadRememberedCpf()) {
-          saveRememberedCpf(rec.rememberedCpfDigits);
-        }
-        if (rec.biometric.enabled) {
-          void restoreBiometricHandleAcrossLayers(rec.cpfId, rec.biometricHandle);
-        }
-        return rec;
+        return finalizeLoadedVaultRecord(rec);
       }
     } catch {
       // Fallback below
@@ -278,11 +327,7 @@ async function readOfflineVault(cpfId: string): Promise<OfflineVaultRecord | nul
     if (raw) {
       const parsed = JSON.parse(raw) as OfflineVaultRecord;
       if (parsed && parsed.cpfId === cpfId) {
-        void putIdbVault(parsed);
-        if (parsed.biometric.enabled) {
-          void restoreBiometricHandleAcrossLayers(parsed.cpfId, parsed.biometricHandle);
-        }
-        return parsed;
+        return finalizeLoadedVaultRecord(parsed, { forcePersist: true });
       }
     }
   } catch {
@@ -292,11 +337,10 @@ async function readOfflineVault(cpfId: string): Promise<OfflineVaultRecord | nul
   // 3. Camada nativa Android: SharedPreferences + FilesDir (sobrevive limpezas de WebView)
   const nativeRec = await readNativeVaultRecord(cpfId);
   if (nativeRec && nativeRec.cpfId === cpfId) {
-    await writeOfflineVault(nativeRec, { skipNativeMirror: true });
-    if (nativeRec.biometric.enabled) {
-      await restoreBiometricHandleAcrossLayers(nativeRec.cpfId, nativeRec.biometricHandle);
-    }
-    return nativeRec;
+    return finalizeLoadedVaultRecord(nativeRec, {
+      skipNativeMirror: true,
+      forcePersist: true,
+    });
   }
 
   return null;
@@ -699,24 +743,114 @@ export async function rehydrateResilientLocalAccount(): Promise<ResilientRecover
 }
 
 function mergeParsedBackupWithCleanState(parsed: Partial<AppState>): AppState {
-  const base = createCleanAppState();
-  return {
-    rows: Array.isArray(parsed.rows) && parsed.rows.length > 0 ? parsed.rows : base.rows,
-    entries: Array.isArray(parsed.entries) ? parsed.entries : [],
-    accounts: Array.isArray(parsed.accounts) ? parsed.accounts : [],
-    creditCards: Array.isArray(parsed.creditCards) ? parsed.creditCards : [],
-    cardPurchases: Array.isArray(parsed.cardPurchases) ? parsed.cardPurchases : [],
-    paidCardInvoices:
-      parsed.paidCardInvoices && typeof parsed.paidCardInvoices === 'object'
-        ? parsed.paidCardInvoices
-        : {},
-    rules: Array.isArray(parsed.rules) ? parsed.rules : base.rules,
-    goals: Array.isArray(parsed.goals) ? parsed.goals : [],
-    recurringBills: Array.isArray(parsed.recurringBills) ? parsed.recurringBills : [],
-    auditLog: Array.isArray(parsed.auditLog) ? parsed.auditLog : [],
-    settings: parsed.settings ? { ...base.settings, ...parsed.settings } : base.settings,
-    chatHistory: Array.isArray(parsed.chatHistory) ? parsed.chatHistory : [],
-  };
+  return migrateAppStateRetroactively(parsed);
+}
+
+export async function persistActiveSessionForUser(cpfId: string): Promise<void> {
+  if (!cpfId.trim()) return;
+  saveActiveSessionPointer(cpfId);
+  try {
+    await saveNativeVaultMirror(
+      NATIVE_MIRROR_ACTIVE_SESSION_KEY,
+      JSON.stringify({ cpfId: cpfId.trim(), updatedAt: new Date().toISOString() })
+    );
+  } catch {
+    // Ignore native mirror failures on web
+  }
+}
+
+export async function clearActiveSessionOnLogout(): Promise<void> {
+  activeLocalCpfId = null;
+  activeOnlineCpfId = null;
+  markExplicitLogout(true);
+  clearActiveSessionPointer();
+  try {
+    await saveNativeVaultMirror(NATIVE_MIRROR_ACTIVE_SESSION_KEY, '');
+  } catch {
+    // Ignore native mirror failures
+  }
+}
+
+export async function restoreActiveUserSession(): Promise<{
+  token: string;
+  cpfId: string;
+  profile: UserProfile;
+  biometric: BiometricConfig;
+  appState: AppState;
+  restoredFromServer: boolean;
+} | null> {
+  try {
+    if (await wasExplicitlyLoggedOut()) {
+      return null;
+    }
+
+    let targetCpfId: string | null = null;
+    const pointer = await loadActiveSessionPointer();
+    if (pointer?.cpfId) {
+      targetCpfId = pointer.cpfId;
+    }
+
+    if (!targetCpfId) {
+      try {
+        const rawNativeSession = await loadNativeVaultMirror(NATIVE_MIRROR_ACTIVE_SESSION_KEY);
+        if (rawNativeSession) {
+          const parsed = JSON.parse(rawNativeSession) as { cpfId?: string };
+          if (parsed?.cpfId && typeof parsed.cpfId === 'string') {
+            targetCpfId = parsed.cpfId;
+          }
+        }
+      } catch {
+        // Ignore malformed native session mirror
+      }
+    }
+
+    if (!targetCpfId) {
+      const scan = await rehydrateResilientLocalAccount();
+      if (scan.existingAccount?.cpfId) {
+        targetCpfId = scan.existingAccount.cpfId;
+      }
+    }
+
+    if (!targetCpfId) return null;
+
+    const vault = await readOfflineVault(targetCpfId);
+    if (!vault) return null;
+
+    activeLocalCpfId = vault.cpfId;
+    if (vault.rememberedCpfDigits && isValidCPF(vault.rememberedCpfDigits)) {
+      saveRememberedCpf(vault.rememberedCpfDigits);
+    }
+    if (vault.profile.username) {
+      saveRememberedUsername(vault.profile.username);
+    }
+    saveCadastralDraft({
+      fullName: vault.profile.fullName,
+      birthDate: vault.profile.birthDate,
+      email: vault.profile.email,
+      phone: vault.profile.phone,
+      username: vault.profile.username,
+      kycDocumentType: vault.profile.kycDocumentType,
+      kycDocumentLast4: vault.profile.kycDocumentLast4,
+    });
+    await persistActiveSessionForUser(vault.cpfId);
+
+    return {
+      token: makeOfflineToken(vault.cpfId),
+      cpfId: vault.cpfId,
+      profile: vault.profile,
+      biometric: {
+        enabled: vault.biometric.enabled,
+        credentialId: vault.biometric.credentialId,
+        deviceLabel: vault.biometric.deviceLabel,
+        mode: vault.biometric.mode,
+        registeredAt: vault.biometric.registeredAt,
+      },
+      appState: migrateAppStateRetroactively(vault.appState),
+      restoredFromServer: false,
+    };
+  } catch {
+    return null;
+  }
 }
 
 export async function restoreVaultFromBackupOnLogin(params: {
@@ -768,6 +902,7 @@ export async function restoreVaultFromBackupOnLogin(params: {
     await writeOfflineVault(existing, { cpfDigitsHint: digits });
     saveRememberedCpf(digits);
     activeLocalCpfId = cpfId;
+    await persistActiveSessionForUser(cpfId);
     return {
       token: makeOfflineToken(cpfId),
       profile: existing.profile,
@@ -812,6 +947,7 @@ export async function restoreVaultFromBackupOnLogin(params: {
     birthDate: profile.birthDate,
   });
   activeLocalCpfId = cpfId;
+  await persistActiveSessionForUser(cpfId);
 
   return {
     token: makeOfflineToken(cpfId),
@@ -1151,6 +1287,14 @@ export async function registerCpfVault(payload: {
     updatedAt: now,
   };
 
+  const legacyV1 = readLegacyV1RawStateIfPresent();
+  const initialRawState =
+    payload.appState && Array.isArray(payload.appState.entries) && payload.appState.entries.length > 0
+      ? payload.appState
+      : legacyV1 && Array.isArray(legacyV1.entries) && legacyV1.entries.length > 0
+      ? legacyV1
+      : payload.appState ?? createCleanAppState();
+
   const record: OfflineVaultRecord = {
     cpfId,
     profile,
@@ -1159,10 +1303,11 @@ export async function registerCpfVault(payload: {
     passwordSalt,
     passwordHash,
     biometric: bioRecord,
-    appState: payload.appState ?? createCleanAppState(),
+    appState: migrateAppStateRetroactively(initialRawState),
   };
   await writeOfflineVault(record, { cpfDigitsHint: digits });
   activeLocalCpfId = cpfId;
+  await persistActiveSessionForUser(cpfId);
 
   if (isRemoteSyncConfigured()) {
     const server = await callServerJson<{
@@ -1280,9 +1425,11 @@ export async function loginCpfVault(payload: {
     }
 
     // Atualiza espelho nativo e camadas locais após login bem-sucedido
+    local.appState = migrateAppStateRetroactively(local.appState);
     await writeOfflineVault(local, {
       cpfDigitsHint: cpfHintToSave,
     });
+    await persistActiveSessionForUser(cpfId);
 
     return {
       token: makeOfflineToken(cpfId),
@@ -1294,7 +1441,7 @@ export async function loginCpfVault(payload: {
         mode: local.biometric.mode,
         registeredAt: local.biometric.registeredAt,
       },
-      appState: local.appState ?? createCleanAppState(),
+      appState: local.appState,
       source: 'local' as const,
     };
   }

@@ -4,6 +4,8 @@ import {
   AppState,
   BankAccount,
   BlockType,
+  CaixinhaBox,
+  CaixinhaMovement,
   CategoryRow,
   CreditCardAccount,
   CreditCardPurchase,
@@ -296,12 +298,14 @@ export function computeMonthSpotlight(
     else if (pm === 'pix') pixSpent += amt;
     else otherSpent += amt;
 
+    if (pm !== 'credit') {
+      spotSpent += amt;
+    }
+
     const inst = parseInstallmentInfo({ ...e, amount: amt });
     if (inst.isInstallment) {
       installmentSpent += amt;
       installmentRemainingTotal += inst.remainingTotalAmount;
-    } else {
-      spotSpent += amt;
     }
   });
 
@@ -1016,6 +1020,8 @@ export function buildFinancialContextSummary(state: AppState): Record<string, un
       creditCards: state.creditCards ?? [],
       cardPurchases: state.cardPurchases ?? [],
       paidCardInvoices: state.paidCardInvoices ?? {},
+      caixinhas: state.caixinhas ?? [],
+      caixinhaMovements: state.caixinhaMovements ?? [],
       totals,
       year,
       focusMonth: safeFocusMonth,
@@ -1469,42 +1475,109 @@ export function computeContinuousCarryoverAndSavings(
   rows: CategoryRow[],
   entries: TransactionEntry[],
   year: number,
-  focusMonth: number
+  focusMonth: number,
+  caixinhas: CaixinhaBox[] = [],
+  caixinhaMovements: CaixinhaMovement[] = [],
+  migratedLegacySavingsRowIds: string[] = []
 ): { previousMonthCarryover: number; isolatedSavingsTotal: number } {
   const safeMonth = Math.min(11, Math.max(0, Math.trunc(focusMonth)));
   const targetAbsMonth = Math.trunc(year) * 12 + safeMonth;
   const rowMap = new Map(rows.map((r) => [r.id, r]));
 
+  const migratedSavingsRowSet = new Set<string>(migratedLegacySavingsRowIds);
+  for (const box of caixinhas) {
+    if (box.migratedFromRowId) {
+      migratedSavingsRowSet.add(box.migratedFromRowId);
+    }
+  }
+
   let carryover = 0;
   let isolatedSavings = 0;
 
   for (const e of entries) {
-    if (isDeduplicatedEntry(e)) continue;
-    const row = rowMap.get(e.rowId);
-    if (!row || row.hidden) continue;
     if (!Number.isFinite(e.year) || !Number.isFinite(e.month) || !Number.isFinite(e.amount)) continue;
-
     const entryAbsMonth = Math.trunc(e.year) * 12 + Math.min(11, Math.max(0, Math.trunc(e.month)));
     const amt = e.amount;
 
+    // Pagamento de fatura já quitado reduz o caixa real do mês em que foi pago
+    if (e.entryNature === 'invoice_payment') {
+      if (entryAbsMonth < targetAbsMonth && e.status === 'paid') {
+        carryover -= amt;
+      }
+      continue;
+    }
+
+    if (isDeduplicatedEntry(e)) continue;
+    const row = rowMap.get(e.rowId);
+    if (!row || row.hidden) continue;
+
     if (entryAbsMonth < targetAbsMonth) {
       if (row.block === 'income') {
-        carryover += amt;
+        if (e.status === 'paid') {
+          carryover += amt;
+        }
       } else if (row.block === 'fixed' || row.block === 'variable') {
-        carryover -= amt;
+        // Compras no Crédito NÃO descontam do saldo em conta (só quando a fatura é paga)
+        if (e.paymentMethod !== 'credit' && e.status === 'paid') {
+          carryover -= amt;
+        }
       } else if (row.block === 'savings') {
-        // Valor guardado na Caixinha fica isolado e não soma no saldo disponível do mês seguinte
-        carryover -= amt;
-        isolatedSavings += amt;
+        if (e.status === 'paid') {
+          carryover -= amt;
+        }
+        if (!migratedSavingsRowSet.has(e.rowId)) {
+          isolatedSavings += amt;
+        }
       }
     } else if (entryAbsMonth === targetAbsMonth && row.block === 'savings') {
-      isolatedSavings += amt;
+      if (!migratedSavingsRowSet.has(e.rowId)) {
+        isolatedSavings += amt;
+      }
     }
   }
 
+  let caixinhaFromMovements = 0;
+  for (const mov of caixinhaMovements) {
+    if (!Number.isFinite(mov.year) || !Number.isFinite(mov.month) || !Number.isFinite(mov.amount)) {
+      continue;
+    }
+    const movAbsMonth = Math.trunc(mov.year) * 12 + Math.min(11, Math.max(0, Math.trunc(mov.month)));
+    const amt = Math.max(0, mov.amount);
+
+    if (movAbsMonth < targetAbsMonth) {
+      if (mov.type === 'deposit') {
+        carryover -= amt;
+        caixinhaFromMovements += amt;
+      } else {
+        carryover += amt;
+        caixinhaFromMovements -= amt;
+      }
+    } else if (movAbsMonth === targetAbsMonth) {
+      if (mov.type === 'deposit') {
+        caixinhaFromMovements += amt;
+      } else {
+        caixinhaFromMovements -= amt;
+      }
+    }
+  }
+
+  const boxBalanceSum = caixinhas.reduce(
+    (sum, box) => sum + (Number.isFinite(box.balance) ? Math.max(0, box.balance) : 0),
+    0
+  );
+  const migratedSeedSum = caixinhas.reduce(
+    (sum, box) =>
+      sum + (Number.isFinite(box.migratedInitialBalance) ? Math.max(0, box.migratedInitialBalance ?? 0) : 0),
+    0
+  );
+  const effectiveCaixinhasBalance =
+    caixinhaMovements.length > 0
+      ? Math.max(0, migratedSeedSum + caixinhaFromMovements)
+      : boxBalanceSum;
+
   return {
     previousMonthCarryover: Number(carryover.toFixed(2)),
-    isolatedSavingsTotal: Number(isolatedSavings.toFixed(2)),
+    isolatedSavingsTotal: Number((isolatedSavings + effectiveCaixinhasBalance).toFixed(2)),
   };
 }
 
@@ -1537,7 +1610,10 @@ export interface MonthlyBudgetForecast {
   categoryRowId: string | 'all';
   currentAccountBalance: number;
   previousMonthCarryover: number;
+  availableCashWithCarryover: number;
   isolatedSavingsTotal: number;
+  caixinhasTotalBalance: number;
+  netCaixinhaInMonth: number;
   realizedSavingsInMonth: number;
   pendingSavingsInMonth: number;
   savingsInMonth: number;
@@ -1545,6 +1621,11 @@ export interface MonthlyBudgetForecast {
   expectedPendingIncome: number;
   totalForecastIncome: number;
   realizedExpense: number;
+  spotExpenseInMonth: number;
+  realizedSpotExpenseInMonth: number;
+  creditPurchasesInMonth: number;
+  monthInvoicesTotal: number;
+  paidInvoicePaymentsInMonth: number;
   pendingRecurringDebits: number;
   pendingScheduledDebits: number;
   unpaidCardInvoices: number;
@@ -1573,6 +1654,9 @@ export function computeMonthlyBudgetForecast(params: {
   creditCards: CreditCardAccount[];
   cardPurchases: CreditCardPurchase[];
   paidCardInvoices: Record<string, boolean>;
+  caixinhas?: CaixinhaBox[];
+  caixinhaMovements?: CaixinhaMovement[];
+  migratedLegacySavingsRowIds?: string[];
   totals: MatrixTotals;
   year: number;
   focusMonth: number;
@@ -1586,6 +1670,9 @@ export function computeMonthlyBudgetForecast(params: {
     creditCards,
     cardPurchases,
     paidCardInvoices,
+    caixinhas = [],
+    caixinhaMovements = [],
+    migratedLegacySavingsRowIds = [],
     year,
     focusMonth,
     categoryRowId = 'all',
@@ -1601,13 +1688,46 @@ export function computeMonthlyBudgetForecast(params: {
       .reduce((sum, a) => sum + (Number.isFinite(a.balance) ? a.balance : 0), 0)
       .toFixed(2)
   );
-  const continuous = computeContinuousCarryoverAndSavings(rows, entries, year, safeMonth);
+  const continuous = computeContinuousCarryoverAndSavings(
+    rows,
+    entries,
+    year,
+    safeMonth,
+    caixinhas,
+    caixinhaMovements,
+    migratedLegacySavingsRowIds
+  );
   const previousMonthCarryover =
     categoryRowId === 'all' ? continuous.previousMonthCarryover : 0;
   const isolatedSavingsTotal = continuous.isolatedSavingsTotal;
   const effectiveCarryOrBalance = hasManualAccounts
     ? currentAccountBalance
     : previousMonthCarryover;
+
+  const caixinhasTotalBalance = Number(
+    caixinhas
+      .reduce((sum, c) => sum + (Number.isFinite(c.balance) ? Math.max(0, c.balance) : 0), 0)
+      .toFixed(2)
+  );
+  const netCaixinhaInMonth = Number(
+    caixinhaMovements
+      .filter((m) => m.year === year && m.month === safeMonth)
+      .reduce((sum, m) => sum + (m.type === 'deposit' ? m.amount : -m.amount), 0)
+      .toFixed(2)
+  );
+
+  let paidInvoicePaymentsInMonth = 0;
+  entries.forEach((e) => {
+    if (
+      e.year === year &&
+      e.month === safeMonth &&
+      e.entryNature === 'invoice_payment' &&
+      e.status === 'paid'
+    ) {
+      paidInvoicePaymentsInMonth += Number.isFinite(e.amount) ? e.amount : 0;
+    }
+  });
+  paidInvoicePaymentsInMonth = Number(paidInvoicePaymentsInMonth.toFixed(2));
 
   const monthEntries = entries.filter((e) => {
     if (e.year !== year || e.month !== safeMonth) return false;
@@ -1619,8 +1739,9 @@ export function computeMonthlyBudgetForecast(params: {
 
   let realizedIncome = 0;
   let pendingEntryIncome = 0;
-  let realizedExpense = 0;
-  let pendingScheduledDebits = 0;
+  let realizedSpotExpense = 0;
+  let pendingSpotExpense = 0;
+  let creditEntriesInMonth = 0;
   let realizedSavingsInMonth = 0;
   let pendingSavingsInMonth = 0;
 
@@ -1632,16 +1753,21 @@ export function computeMonthlyBudgetForecast(params: {
       if (e.status === 'paid') realizedIncome += amt;
       else pendingEntryIncome += amt;
     } else if (row.block === 'fixed' || row.block === 'variable') {
-      if (e.status === 'paid') realizedExpense += amt;
-      else pendingScheduledDebits += amt;
+      // Despesas no Crédito vão para a fatura do cartão, NÃO descontam do saldo em conta
+      if (e.paymentMethod === 'credit') {
+        creditEntriesInMonth += amt;
+      } else {
+        if (e.status === 'paid') realizedSpotExpense += amt;
+        else pendingSpotExpense += amt;
+      }
     } else if (row.block === 'savings') {
-      // Valor destinado à Caixinha fica isolado do orçamento livre do mês e do saldo transportado
       if (e.status === 'paid') realizedSavingsInMonth += amt;
       else pendingSavingsInMonth += amt;
     }
   });
 
   const savingsInMonth = Number((realizedSavingsInMonth + pendingSavingsInMonth).toFixed(2));
+  const spotExpenseInMonth = Number((realizedSpotExpense + pendingSpotExpense).toFixed(2));
 
   let pendingRecurringIncome = 0;
   let pendingRecurringDebits = 0;
@@ -1676,24 +1802,43 @@ export function computeMonthlyBudgetForecast(params: {
       ? computeAllCreditCardsOverview(creditCards, cardPurchases, paidCardInvoices, year, safeMonth)
       : null;
   const unpaidCardInvoices = cardsOverview ? cardsOverview.monthUnpaidInvoice : 0;
+  const monthInvoicesTotal = cardsOverview
+    ? cardsOverview.monthTotalInvoice
+    : Number(creditEntriesInMonth.toFixed(2));
+  const creditPurchasesInMonth = Number(
+    Math.max(monthInvoicesTotal, creditEntriesInMonth).toFixed(2)
+  );
 
   const expectedPendingIncome = Number((pendingEntryIncome + pendingRecurringIncome).toFixed(2));
   const totalForecastIncome = Number((realizedIncome + expectedPendingIncome).toFixed(2));
   const totalPendingCommitments = Number(
-    (pendingRecurringDebits + pendingScheduledDebits + unpaidCardInvoices).toFixed(2)
+    (pendingRecurringDebits + pendingSpotExpense + unpaidCardInvoices).toFixed(2)
   );
+  const realizedExpense = Number((realizedSpotExpense + paidInvoicePaymentsInMonth).toFixed(2));
   const totalForecastExpense = Number((realizedExpense + totalPendingCommitments).toFixed(2));
 
-  // Dinheiro na mão agora: saldo base + receitas já recebidas - gastos já pagos - caixinha já reservada
-  const cashInHand = Number(
-    (effectiveCarryOrBalance + realizedIncome - realizedExpense - realizedSavingsInMonth).toFixed(2)
-  );
+  // Livre c/ Saldo Anterior: dinheiro real disponível hoje
+  // Se houver contas bancárias ativas, currentAccountBalance já é atualizado a cada Pix/Débito/Fatura/Caixinha.
+  // Sem contas manuais, soma-se o transportado anterior + entradas recebidas - gastos à vista pagos - faturas pagas - caixinha líquida.
+  const availableCashWithCarryover = hasManualAccounts
+    ? currentAccountBalance
+    : Number(
+        (
+          previousMonthCarryover +
+          realizedIncome -
+          realizedSpotExpense -
+          paidInvoicePaymentsInMonth -
+          netCaixinhaInMonth -
+          realizedSavingsInMonth
+        ).toFixed(2)
+      );
+
+  const cashInHand = availableCashWithCarryover;
   const committedInMonth = Number((totalPendingCommitments + pendingSavingsInMonth).toFixed(2));
 
   // Próximo ciclo (funciona continuamente em viradas de ano: Dez/2026 -> Jan/2027, 2028+)
   const nextCycle = shiftYearMonth(year, safeMonth, 1);
 
-  // Compromissos futuros (M+1 e próximos 3 meses) combinando cartões, parcelas de lançamentos e recorrências
   let futureNextMonthCommitments = 0;
   let futureNext3MonthsTotal = 0;
   if (categoryRowId === 'all') {
@@ -1734,7 +1879,7 @@ export function computeMonthlyBudgetForecast(params: {
     const next1ScheduledEntries = entries
       .filter((e) => {
         if (e.year !== nextCycle.year || e.month !== nextCycle.month) return false;
-        if (isDeduplicatedEntry(e) || e.status === 'paid') return false;
+        if (isDeduplicatedEntry(e) || e.status === 'paid' || e.paymentMethod === 'credit') return false;
         const row = rowMap.get(e.rowId);
         return Boolean(row && !row.hidden && (row.block === 'fixed' || row.block === 'variable'));
       })
@@ -1770,7 +1915,7 @@ export function computeMonthlyBudgetForecast(params: {
       const scheduledAmt = entries
         .filter((e) => {
           if (e.year !== mTarget.year || e.month !== mTarget.month) return false;
-          if (isDeduplicatedEntry(e) || e.status === 'paid') return false;
+          if (isDeduplicatedEntry(e) || e.status === 'paid' || e.paymentMethod === 'credit') return false;
           const row = rowMap.get(e.rowId);
           return Boolean(row && !row.hidden && (row.block === 'fixed' || row.block === 'variable'));
         })
@@ -1780,24 +1925,22 @@ export function computeMonthlyBudgetForecast(params: {
     futureNext3MonthsTotal = Number(sum3Months.toFixed(2));
   }
 
-  // Formula:
-  // (saldoAtual ou saldoAnteriorLivre) + receitasPrevistas - gastosRealizados - pendências - caixinhaDoMes
+  // Quanto ainda pode gastar após quitar pendências e faturas em aberto do mês
   const safeToSpendRemaining = Number(
     (
-      effectiveCarryOrBalance +
-      totalForecastIncome -
-      realizedExpense -
+      availableCashWithCarryover +
+      expectedPendingIncome -
       totalPendingCommitments -
-      savingsInMonth
+      pendingSavingsInMonth
     ).toFixed(2)
   );
   const projectedMonthClose = Number(
-    (totalForecastIncome - totalForecastExpense - savingsInMonth).toFixed(2)
+    (totalForecastIncome - spotExpenseInMonth - monthInvoicesTotal - savingsInMonth).toFixed(2)
   );
   const projectedCarryoverToNextMonth = safeToSpendRemaining;
 
   const budgetBase = Math.max(0, effectiveCarryOrBalance + totalForecastIncome);
-  const committedTotalForUtilization = totalForecastExpense + savingsInMonth;
+  const committedTotalForUtilization = spotExpenseInMonth + monthInvoicesTotal + pendingRecurringDebits + savingsInMonth;
   const budgetUtilizationPct =
     budgetBase > 0
       ? Number(Math.min(180, (committedTotalForUtilization / budgetBase) * 100).toFixed(1))
@@ -1816,18 +1959,26 @@ export function computeMonthlyBudgetForecast(params: {
     year,
     month: safeMonth,
     categoryRowId,
-    currentAccountBalance: effectiveCarryOrBalance,
+    currentAccountBalance: availableCashWithCarryover,
     previousMonthCarryover,
+    availableCashWithCarryover,
     isolatedSavingsTotal,
+    caixinhasTotalBalance,
+    netCaixinhaInMonth,
     realizedSavingsInMonth: Number(realizedSavingsInMonth.toFixed(2)),
     pendingSavingsInMonth: Number(pendingSavingsInMonth.toFixed(2)),
     savingsInMonth,
     realizedIncome: Number(realizedIncome.toFixed(2)),
     expectedPendingIncome,
     totalForecastIncome,
-    realizedExpense: Number(realizedExpense.toFixed(2)),
+    realizedExpense,
+    spotExpenseInMonth,
+    realizedSpotExpenseInMonth: Number(realizedSpotExpense.toFixed(2)),
+    creditPurchasesInMonth,
+    monthInvoicesTotal: Number(monthInvoicesTotal.toFixed(2)),
+    paidInvoicePaymentsInMonth,
     pendingRecurringDebits: Number(pendingRecurringDebits.toFixed(2)),
-    pendingScheduledDebits: Number(pendingScheduledDebits.toFixed(2)),
+    pendingScheduledDebits: Number(pendingSpotExpense.toFixed(2)),
     unpaidCardInvoices: Number(unpaidCardInvoices.toFixed(2)),
     totalPendingCommitments,
     totalForecastExpense,
