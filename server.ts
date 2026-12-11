@@ -1,5 +1,6 @@
 import "dotenv/config";
 import express, { Request, Response, NextFunction } from "express";
+import http from "http";
 import crypto from "crypto";
 import fs from "fs";
 import path from "path";
@@ -85,6 +86,8 @@ interface StoredProfile {
   birthDate: string;
   email?: string;
   phone?: string;
+  username?: string;
+  hasPasswordLogin?: boolean;
   kycStatus: KycStatus;
   kycDocumentType?: KycDocumentType;
   kycDocumentLast4?: string;
@@ -99,6 +102,7 @@ interface VaultRecord {
   cpfId: string;
   profile: StoredProfile;
   pinHash: string;
+  passwordHash?: string;
   biometric: StoredBiometric;
   appState: Record<string, unknown>;
 }
@@ -196,6 +200,68 @@ function toClientBiometric(bio: StoredBiometric) {
   };
 }
 
+function toClientProfile(vault: VaultRecord): StoredProfile {
+  return {
+    ...vault.profile,
+    hasPasswordLogin: Boolean(vault.passwordHash),
+  };
+}
+
+function normalizeUsername(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const clean = raw.trim().toLowerCase();
+  if (!/^[a-z0-9._-]{3,32}$/.test(clean)) return null;
+  return clean;
+}
+
+function validatePasswordFormat(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  if (raw.length < 6 || raw.length > 128) return null;
+  return raw;
+}
+
+function resolveUsernameIndexPath(): string | null {
+  const target = path.resolve(VAULT_DIR, "usernames.json");
+  if (!target.startsWith(VAULT_DIR + path.sep)) return null;
+  return target;
+}
+
+function readUsernameIndex(): Record<string, string> {
+  const filePath = resolveUsernameIndexPath();
+  if (!filePath || !fs.existsSync(filePath)) return {};
+  try {
+    const parsed = JSON.parse(fs.readFileSync(filePath, "utf8")) as Record<string, unknown>;
+    const clean: Record<string, string> = {};
+    for (const [k, v] of Object.entries(parsed)) {
+      if (typeof v === "string" && /^[a-f0-9]{64}$/.test(v)) {
+        clean[k.toLowerCase()] = v;
+      }
+    }
+    return clean;
+  } catch {
+    return {};
+  }
+}
+
+function writeUsernameIndex(index: Record<string, string>): void {
+  const filePath = resolveUsernameIndexPath();
+  if (!filePath) return;
+  const tmpPath = `${filePath}.tmp`;
+  fs.writeFileSync(tmpPath, JSON.stringify(index, null, 2), "utf8");
+  fs.renameSync(tmpPath, filePath);
+}
+
+function setUsernameMapping(username: string | undefined, cpfId: string, previousUsername?: string): void {
+  const index = readUsernameIndex();
+  if (previousUsername && index[previousUsername.toLowerCase()] === cpfId) {
+    delete index[previousUsername.toLowerCase()];
+  }
+  if (username) {
+    index[username.toLowerCase()] = cpfId;
+  }
+  writeUsernameIndex(index);
+}
+
 function issueSessionToken(cpfId: string): string {
   const payload = {
     cpfId,
@@ -267,6 +333,33 @@ function validatePinFormat(pin: unknown): string | null {
 // ==================== AUTH & VAULT ENDPOINTS ====================
 
 app.post("/api/auth/lookup", (req, res) => {
+  const rawUsername = typeof req.body?.username === "string" ? req.body.username.trim() : "";
+  if (rawUsername) {
+    const normalized = normalizeUsername(rawUsername);
+    if (!normalized) {
+      res.status(400).json({ error: "Usuário inválido. Use de 3 a 32 caracteres (letras, números, ., _ ou -)." });
+      return;
+    }
+    const idx = readUsernameIndex();
+    const cpfId = idx[normalized];
+    const vault = cpfId ? readVault(cpfId) : null;
+    if (!vault) {
+      res.json({ exists: false, usernameHint: normalized });
+      return;
+    }
+    res.json({
+      exists: true,
+      cpfId: vault.cpfId,
+      maskedCpf: vault.profile.maskedCpf,
+      fullNameHint: vault.profile.fullName,
+      usernameHint: vault.profile.username,
+      hasPasswordLogin: Boolean(vault.passwordHash),
+      kycStatus: vault.profile.kycStatus,
+      biometric: toClientBiometric(vault.biometric),
+    });
+    return;
+  }
+
   const cpfDigits = cleanCpf(req.body?.cpf);
   if (!isValidCpfServer(cpfDigits)) {
     res.status(400).json({ error: "CPF inválido. Verifique os 11 dígitos informados." });
@@ -289,6 +382,8 @@ app.post("/api/auth/lookup", (req, res) => {
     cpfId,
     maskedCpf: vault.profile.maskedCpf,
     fullNameHint: vault.profile.fullName,
+    usernameHint: vault.profile.username,
+    hasPasswordLogin: Boolean(vault.passwordHash),
     kycStatus: vault.profile.kycStatus,
     biometric: toClientBiometric(vault.biometric),
   });
@@ -323,6 +418,31 @@ app.post("/api/auth/register", (req, res) => {
     return;
   }
 
+  let username: string | undefined;
+  if (typeof req.body?.username === "string" && req.body.username.trim()) {
+    const normalized = normalizeUsername(req.body.username);
+    if (!normalized) {
+      res.status(400).json({ error: "Usuário deve ter de 3 a 32 caracteres (a-z, 0-9, ., _ ou -)." });
+      return;
+    }
+    const idx = readUsernameIndex();
+    if (idx[normalized] && idx[normalized] !== cpfId) {
+      res.status(409).json({ error: "Este nome de usuário já está em uso." });
+      return;
+    }
+    username = normalized;
+  }
+
+  let passwordHash: string | undefined;
+  if (typeof req.body?.password === "string" && req.body.password.length > 0) {
+    const validPass = validatePasswordFormat(req.body.password);
+    if (!validPass) {
+      res.status(400).json({ error: "A senha deve conter no mínimo 6 caracteres." });
+      return;
+    }
+    passwordHash = hashSecret(validPass);
+  }
+
   const now = new Date().toISOString();
   const kycStatusInput = req.body?.kycStatus;
   const kycStatus: KycStatus =
@@ -344,6 +464,8 @@ app.post("/api/auth/register", (req, res) => {
     birthDate,
     email: typeof req.body?.email === "string" && req.body.email.trim() ? req.body.email.trim() : undefined,
     phone: typeof req.body?.phone === "string" && req.body.phone.trim() ? req.body.phone.trim() : undefined,
+    username,
+    hasPasswordLogin: Boolean(passwordHash),
     kycStatus,
     kycDocumentType: validDocType,
     kycDocumentLast4: docLast4 || undefined,
@@ -384,35 +506,63 @@ app.post("/api/auth/register", (req, res) => {
     cpfId,
     profile,
     pinHash: hashSecret(pin),
+    passwordHash,
     biometric,
     appState: initialState,
   };
 
   writeVault(record);
+  if (username) {
+    setUsernameMapping(username, cpfId);
+  }
   const token = issueSessionToken(cpfId);
 
   res.status(201).json({
     token,
-    profile: record.profile,
+    profile: toClientProfile(record),
     biometric: toClientBiometric(record.biometric),
     appState: record.appState,
   });
 });
 
 app.post("/api/auth/login", (req, res) => {
-  const cpfDigits = cleanCpf(req.body?.cpf);
-  if (!isValidCpfServer(cpfDigits)) {
-    res.status(400).json({ error: "CPF inválido." });
-    return;
-  }
-  const cpfId = hashCpfId(cpfDigits);
-  const vault = readVault(cpfId);
-  if (!vault) {
-    res.status(404).json({ error: "Conta não localizada para este CPF." });
+  let cpfId: string | null = null;
+  const rawUsername = typeof req.body?.username === "string" ? req.body.username.trim() : "";
+  const rawCpf = typeof req.body?.cpf === "string" ? req.body.cpf : "";
+
+  if (rawCpf && cleanCpf(rawCpf).length === 11) {
+    const cpfDigits = cleanCpf(rawCpf);
+    if (!isValidCpfServer(cpfDigits)) {
+      res.status(400).json({ error: "CPF inválido." });
+      return;
+    }
+    cpfId = hashCpfId(cpfDigits);
+  } else if (rawUsername) {
+    const normalized = normalizeUsername(rawUsername);
+    if (!normalized) {
+      res.status(400).json({ error: "Usuário inválido." });
+      return;
+    }
+    const idx = readUsernameIndex();
+    cpfId = idx[normalized] ?? null;
+  } else {
+    res.status(400).json({ error: "Informe um CPF válido ou nome de usuário." });
     return;
   }
 
-  const method = req.body?.method === "biometric" ? "biometric" : "pin";
+  const vault = cpfId ? readVault(cpfId) : null;
+  if (!vault || !cpfId) {
+    res.status(404).json({ error: "Conta não localizada para as credenciais informadas." });
+    return;
+  }
+
+  const method =
+    req.body?.method === "biometric"
+      ? "biometric"
+      : req.body?.method === "password"
+      ? "password"
+      : "pin";
+
   if (method === "biometric") {
     if (!vault.biometric.enabled || !vault.biometric.deviceKeyHash) {
       res.status(401).json({ error: "Biometria não configurada para esta conta. Use seu PIN." });
@@ -431,6 +581,12 @@ app.post("/api/auth/login", (req, res) => {
       });
       return;
     }
+  } else if (method === "password") {
+    const password = validatePasswordFormat(req.body?.password);
+    if (!vault.passwordHash || !password || !verifySecret(password, vault.passwordHash)) {
+      res.status(401).json({ error: "Usuário ou senha incorretos. Tente novamente." });
+      return;
+    }
   } else {
     const pin = validatePinFormat(req.body?.pin);
     if (!pin || !verifySecret(pin, vault.pinHash)) {
@@ -442,7 +598,7 @@ app.post("/api/auth/login", (req, res) => {
   const token = issueSessionToken(cpfId);
   res.json({
     token,
-    profile: vault.profile,
+    profile: toClientProfile(vault),
     biometric: toClientBiometric(vault.biometric),
     appState: vault.appState,
   });
@@ -456,7 +612,13 @@ app.post("/api/auth/unlock", requireVaultAuth, (req: AuthenticatedRequest, res) 
     return;
   }
 
-  const method = req.body?.method === "biometric" ? "biometric" : "pin";
+  const method =
+    req.body?.method === "biometric"
+      ? "biometric"
+      : req.body?.method === "password"
+      ? "password"
+      : "pin";
+
   if (method === "biometric") {
     if (!vault.biometric.enabled || !vault.biometric.deviceKeyHash) {
       res.status(401).json({ error: "Biometria não configurada. Utilize o PIN." });
@@ -471,6 +633,12 @@ app.post("/api/auth/unlock", requireVaultAuth, (req: AuthenticatedRequest, res) 
       !verifySecret(deviceKey, vault.biometric.deviceKeyHash)
     ) {
       res.status(401).json({ error: "Falha na validação biométrica deste dispositivo." });
+      return;
+    }
+  } else if (method === "password") {
+    const password = validatePasswordFormat(req.body?.password);
+    if (!vault.passwordHash || !password || !verifySecret(password, vault.passwordHash)) {
+      res.status(401).json({ error: "Senha incorreta. Tente novamente." });
       return;
     }
   } else {
@@ -491,7 +659,7 @@ app.get("/api/vault", requireVaultAuth, (req: AuthenticatedRequest, res) => {
     return;
   }
   res.json({
-    profile: vault.profile,
+    profile: toClientProfile(vault),
     biometric: toClientBiometric(vault.biometric),
     appState: vault.appState,
   });
@@ -514,6 +682,65 @@ app.put("/api/vault", requireVaultAuth, (req: AuthenticatedRequest, res) => {
   writeVault(vault);
 
   res.json({ savedAt: vault.profile.updatedAt });
+});
+
+app.put("/api/vault/profile", requireVaultAuth, (req: AuthenticatedRequest, res) => {
+  const vault = readVault(req.authCpfId!);
+  if (!vault) {
+    res.status(404).json({ error: "Cofre não encontrado." });
+    return;
+  }
+
+  const now = new Date().toISOString();
+  if (typeof req.body?.fullName === "string") {
+    const trimmed = req.body.fullName.trim();
+    if (trimmed.length < 3) {
+      res.status(400).json({ error: "Nome completo deve ter ao menos 3 caracteres." });
+      return;
+    }
+    vault.profile.fullName = trimmed;
+  }
+  if (typeof req.body?.birthDate === "string") {
+    const bd = req.body.birthDate.trim();
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(bd)) {
+      res.status(400).json({ error: "Data de nascimento inválida." });
+      return;
+    }
+    vault.profile.birthDate = bd;
+  }
+  if (req.body?.email !== undefined) {
+    vault.profile.email =
+      typeof req.body.email === "string" && req.body.email.trim() ? req.body.email.trim() : undefined;
+  }
+  if (req.body?.phone !== undefined) {
+    vault.profile.phone =
+      typeof req.body.phone === "string" && req.body.phone.trim() ? req.body.phone.trim() : undefined;
+  }
+  if (req.body?.username !== undefined) {
+    const rawUser = typeof req.body.username === "string" ? req.body.username.trim() : "";
+    const previousUsername = vault.profile.username;
+    if (!rawUser) {
+      vault.profile.username = undefined;
+      setUsernameMapping(undefined, vault.cpfId, previousUsername);
+    } else {
+      const normalized = normalizeUsername(rawUser);
+      if (!normalized) {
+        res.status(400).json({ error: "Usuário deve ter de 3 a 32 caracteres (a-z, 0-9, ., _ ou -)." });
+        return;
+      }
+      const idx = readUsernameIndex();
+      if (idx[normalized] && idx[normalized] !== vault.cpfId) {
+        res.status(409).json({ error: "Este nome de usuário já está em uso." });
+        return;
+      }
+      vault.profile.username = normalized;
+      setUsernameMapping(normalized, vault.cpfId, previousUsername);
+    }
+  }
+
+  vault.profile.updatedAt = now;
+  writeVault(vault);
+  res.json({ profile: toClientProfile(vault) });
 });
 
 app.put("/api/vault/kyc", requireVaultAuth, (req: AuthenticatedRequest, res) => {
@@ -542,7 +769,7 @@ app.put("/api/vault/kyc", requireVaultAuth, (req: AuthenticatedRequest, res) => 
   vault.profile.updatedAt = now;
   writeVault(vault);
 
-  res.json({ profile: vault.profile });
+  res.json({ profile: toClientProfile(vault) });
 });
 
 app.put("/api/vault/security", requireVaultAuth, (req: AuthenticatedRequest, res) => {
@@ -554,10 +781,19 @@ app.put("/api/vault/security", requireVaultAuth, (req: AuthenticatedRequest, res
 
   const now = new Date().toISOString();
 
-  if (req.body?.newPin !== undefined) {
+  const verifyCurrentChallenge = (): boolean => {
     const currentPin = validatePinFormat(req.body?.currentPin);
-    if (!currentPin || !verifySecret(currentPin, vault.pinHash)) {
-      res.status(401).json({ error: "PIN atual incorreto para alterar o PIN." });
+    if (currentPin && verifySecret(currentPin, vault.pinHash)) return true;
+    const currentPassword = validatePasswordFormat(req.body?.currentPassword);
+    if (currentPassword && vault.passwordHash && verifySecret(currentPassword, vault.passwordHash)) {
+      return true;
+    }
+    return false;
+  };
+
+  if (req.body?.newPin !== undefined) {
+    if (!verifyCurrentChallenge()) {
+      res.status(401).json({ error: "PIN ou senha atual incorreto para alterar o PIN." });
       return;
     }
     const newPin = validatePinFormat(req.body?.newPin);
@@ -566,6 +802,39 @@ app.put("/api/vault/security", requireVaultAuth, (req: AuthenticatedRequest, res
       return;
     }
     vault.pinHash = hashSecret(newPin);
+  }
+
+  if (req.body?.username !== undefined) {
+    const rawUser = typeof req.body.username === "string" ? req.body.username.trim() : "";
+    const previousUsername = vault.profile.username;
+    if (rawUser) {
+      const normalized = normalizeUsername(rawUser);
+      if (!normalized) {
+        res.status(400).json({ error: "Usuário deve ter de 3 a 32 caracteres (a-z, 0-9, ., _ ou -)." });
+        return;
+      }
+      const idx = readUsernameIndex();
+      if (idx[normalized] && idx[normalized] !== vault.cpfId) {
+        res.status(409).json({ error: "Este nome de usuário já está em uso." });
+        return;
+      }
+      vault.profile.username = normalized;
+      setUsernameMapping(normalized, vault.cpfId, previousUsername);
+    }
+  }
+
+  if (req.body?.newPassword !== undefined) {
+    if (!verifyCurrentChallenge()) {
+      res.status(401).json({ error: "Informe o PIN ou senha atual para definir ou alterar a senha." });
+      return;
+    }
+    const newPass = validatePasswordFormat(req.body.newPassword);
+    if (!newPass) {
+      res.status(400).json({ error: "A nova senha deve conter no mínimo 6 caracteres." });
+      return;
+    }
+    vault.passwordHash = hashSecret(newPass);
+    vault.profile.hasPasswordLogin = true;
   }
 
   if (req.body?.biometric !== undefined) {
@@ -596,7 +865,7 @@ app.put("/api/vault/security", requireVaultAuth, (req: AuthenticatedRequest, res
   writeVault(vault);
 
   res.json({
-    profile: vault.profile,
+    profile: toClientProfile(vault),
     biometric: toClientBiometric(vault.biometric),
   });
 });
@@ -635,17 +904,14 @@ function detectComplianceViolationServer(message: string): string | null {
   const violates =
     /(digitar|informar|inserir|enviar|pedir|salvar|armazenar|simular|coletar|passar|qual)\s+.{0,30}(senha\s*(banc|do\s*banco|do\s*app|da\s*conta|do\s*cart[aã]o)|pin\s*banc|token\s*(banc|sms|seguran)|c[oó]digo\s*(sms|mfa|2fa|token)|cvv|c[oó]digo\s*de\s*seguran[cç]a|validade\s*do\s*cart[aã]o|n[uú]mero\s*completo\s*do\s*cart[aã]o)/i.test(
       normalized
-    ) ||
-    /(burlar|pular|contornar|ignorar)\s+.{0,30}(consentimento|oauth|fapi|open\s*finance|autentica[cç][aã]o)/i.test(
-      normalized
     );
 
   if (!violates) return null;
 
   return (
-    "Por conformidade obrigatória com a LGPD e as regulamentações do Banco Central (Open Finance Brasil), " +
-    "este módulo não solicita, coleta, simula ou armazena senhas bancárias, PINs, tokens de segurança, códigos SMS/MFA, CVV, data de validade ou número completo de cartão.\n\n" +
-    "**Caminho oficial:** Toda conexão ou renovação de instituição financeira ocorre exclusivamente fora do aplicativo, no ambiente oficial do banco via **OAuth 2.0 / FAPI + PKCE**, com consentimento explícito, prazo definido e revogação imediata."
+    "Por conformidade com a LGPD e proteção dos seus dados, este aplicativo nunca solicita, coleta ou armazena " +
+    "senhas bancárias, PINs de cartão, tokens de segurança, códigos SMS/MFA, CVV, validade ou número completo de cartão.\n\n" +
+    "Para gerenciar seus cartões e saldos com segurança, cadastre apenas a instituição, apelido ou 4 últimos dígitos opcionais, limite total e datas de fechamento/vencimento na aba **Cartões**."
   );
 }
 
@@ -658,8 +924,8 @@ function buildSystemInstruction(
     persona === "friend"
       ? `VOZ ATIVA: "Chat Amigo" — Seja próximo, humano, parceiro, direto e sem julgamentos. Fale como um amigo de confiança que entende de finanças do dia a dia, apontando vazamentos silenciosos e sugerindo ajustes realistas sem sacrificar o bem-estar.`
       : persona === "banker"
-      ? `VOZ ATIVA: "Gerente Bancário Exclusivo (Private Banker)" — Seja objetivo, analítico, elegante e focado em gestão patrimonial. Analise RESULTADO mensal, reserva GUARDADO / VALOR TOTAL, estabilidade das receitas vs. despesas, margem de risco, alocação em liquidez diária (CDI), pós-fixados, prefixados e IPCA+, e projeções com cenários Conservador, Base e Otimista. Inclua sempre uma breve nota de que projeções são educativas e dependem das condições de mercado.`
-      : `VOZ ATIVA: "Modo Integrado (Chat Amigo + Gerente Bancário Exclusivo)" — Combine as duas vozes de forma complementar e claramente estruturada: comece com a visão acolhedora e prática do Chat Amigo (hábitos, economia cotidiana, fluxo do mês) e em seguida traga a recomendação estratégica do Gerente Bancário Exclusivo (alocação patrimonial, liquidez, cenários de rentabilidade).`;
+      ? `VOZ ATIVA: "Gerente Bancário Exclusivo (Private Banker)" — Seja objetivo, analítico, elegante e focado em gestão patrimonial. Analise RESULTADO mensal, reserva GUARDADO / VALOR TOTAL, estabilidade das receitas vs. despesas, limites de cartões, alocação em liquidez diária (CDI), pós-fixados, prefixados e IPCA+, e projeções com cenários Conservador, Base e Otimista. Inclua sempre uma breve nota de que projeções são educativas e dependem das condições de mercado.`
+      : `VOZ ATIVA: "Modo Integrado (Chat Amigo + Gerente Bancário Exclusivo)" — Combine as duas vozes de forma complementar e claramente estruturada: comece com a visão acolhedora e prática do Chat Amigo (hábitos, economia cotidiana, fluxo do mês) e em seguida traga a recomendação estratégica do Gerente Bancário Exclusivo (alocação patrimonial, limites de crédito, liquidez e cenários de rentabilidade).`;
 
   const langRule =
     language === "en"
@@ -668,26 +934,23 @@ function buildSystemInstruction(
       ? "Español (es), manteniendo los montos en reales brasileños (R$ 1.234,56)."
       : "Português do Brasil (pt-BR), com formatação monetária R$ 1.234,56.";
 
-  return `Você é o módulo especialista em Open Finance Brasil e consultor financeiro exclusivo do aplicativo "Thayllon Private Control (CF 2026+)".
+  return `Você é o consultor financeiro exclusivo do aplicativo "ORBE Finanças".
 Idioma obrigatório de resposta: ${langRule}
 
 ${personaGuide}
 
-REGRAS OBRIGATÓRIAS DE SEGURANÇA E CONFORMIDADE (LGPD / BACEN):
-1. NUNCA solicite, colete, peça para digitar, simule campos ou armazene senhas bancárias, tokens de segurança, PINs bancários, códigos SMS/MFA ou dados sensíveis de cartão físico (número completo, CVV, data de validade).
-2. Toda conexão com instituições financeiras ocorre fora do app, no ambiente oficial do banco (OAuth 2.0 / FAPI + PKCE, via Open Finance oficial, Pluggy ou Belvo), com consentimento explícito, prazo definido e possibilidade de revogação a qualquer momento.
-3. Trate saldos, extratos, lançamentos, limites e faturas de cartão como dados pessoais sensíveis sob a LGPD. Nunca exponha dados técnicos sensíveis.
-4. Se o usuário pedir algo que exija senha bancária ou tentar burlar o fluxo de consentimento, recuse com clareza e oriente o caminho oficial pelo fluxo OAuth 2.0 / FAPI do banco na aba "Contas & Open Finance".
+REGRAS OBRIGATÓRIAS DE SEGURANÇA E PRIVACIDADE (LGPD):
+1. NUNCA solicite, colete, peça para digitar ou armazene senhas bancárias, tokens de segurança, PINs bancários, códigos SMS/MFA ou dados sensíveis de cartão físico (número completo, CVV, data de validade).
+2. Trate saldos, lançamentos, limites e faturas de cartão como dados pessoais sensíveis sob a LGPD.
 
-COMO ATUAR COM OS DADOS DO OPEN FINANCE:
-1. Leia e cite OS NÚMEROS REAIS do usuário fornecidos no contexto JSON abaixo. Nunca invente valores que contradigam o contexto. Se os valores estiverem zerados (R$ 0,00), oriente o usuário com clareza a preencher os primeiros lançamentos ou conectar contas via fluxo oficial.
+COMO ATUAR COM OS DADOS DO USUÁRIO:
+1. Leia e cite OS NÚMEROS REAIS do usuário fornecidos no contexto JSON abaixo. Nunca invente valores que contradigam o contexto. Se os valores estiverem zerados (R$ 0,00), oriente o usuário com clareza a registrar os primeiros lançamentos, contas ou cartões.
 2. Consolide contas, transações e faturas sem duplicar transferências internas ou pagamentos de fatura ao analisar gastos reais (observe o campo "transferenciasEPagamentosFaturaDesduplicados" no contexto).
-3. Diferencie claramente gastos à vista ("gastoAVista") vs. compras parceladas ("gastoParceladoNoMes" e "saldoRestanteParcelamentos"), limites disponíveis vs. totais e datas de fechamento/vencimento e status das faturas (aberta/fechada/paga).
-4. Quando houver ausência de sincronização, consentimento expirado ("consent_expired") ou erro de conector ("sync_error") em "contasBancariasConectadas", informe o estado de forma transparente e indique a renovação no fluxo oficial do banco sem expor detalhes técnicos sensíveis.
-5. Quando o usuário perguntar sobre projeções de investimento, calcule e apresente cenários claros (Conservador, Base, Otimista) com base no valor guardado e na capacidade de aporte mensal observada no RESULTADO, incluindo nota discreta de que são simulações educativas sujeitas às condições de mercado.
-6. Seja conciso, escaneável (subtítulos curtos e listas objetivas) e acionável.
+3. Diferencie claramente gastos à vista ("gastoAVista") vs. compras parceladas ("gastoParceladoNoMes" e "saldoRestanteParcelamentos"), limite total, limite livre, limite comprometido em parcelas futuras, e datas de fechamento/vencimento dos cartões em "cartoesCredito".
+4. Quando o usuário perguntar sobre projeções de investimento, calcule e apresente cenários claros (Conservador, Base, Otimista) com base no valor guardado e na capacidade de aporte mensal observada no RESULTADO, incluindo nota discreta de que são simulações educativas sujeitas às condições de mercado.
+5. Seja conciso, escaneável (subtítulos curtos e listas objetivas) e acionável.
 
-DADOS FINANCEIROS ATUAIS DO USUÁRIO (OPEN FINANCE & GRADE CF — LGPD SAFE):
+DADOS FINANCEIROS ATUAIS DO USUÁRIO (GRADE CF & CARTÕES — LGPD SAFE):
 ${contextJson}`;
 }
 
@@ -703,7 +966,7 @@ app.post("/api/assistant/chat", requireVaultAuth, async (req: AuthenticatedReque
     if (complianceRefusal) {
       res.json({
         reply: complianceRefusal,
-        model: "open-finance-lgpd-guard",
+        model: "lgpd-privacy-guard",
       });
       return;
     }
@@ -757,8 +1020,242 @@ app.post("/api/assistant/chat", requireVaultAuth, async (req: AuthenticatedReque
   }
 });
 
+// ==================== APK DOWNLOAD & DISTRIBUTION ENDPOINTS ====================
+const APK_CANDIDATES = [
+  "release-apks/thayllon-private-control-debug.apk",
+  "android/app/build/outputs/apk/debug/app-debug.apk",
+  "public/downloads/thayllon-private-control.apk",
+] as const;
+
+const GITHUB_APK_REPO = "TecToy-stack/thayllon-private-control";
+const GITHUB_APK_WORKFLOW_URL =
+  "https://github.com/TecToy-stack/thayllon-private-control/actions/workflows/build-android-apk.yml";
+
+function findAvailableApk(): {
+  filePath: string;
+  filename: string;
+  sizeBytes: number;
+  updatedAt: string;
+} | null {
+  for (const rel of APK_CANDIDATES) {
+    const resolved = path.resolve(__dirname, rel);
+    if (!resolved.startsWith(__dirname + path.sep)) continue;
+    try {
+      if (fs.existsSync(resolved)) {
+        const stat = fs.statSync(resolved);
+        if (stat.isFile() && stat.size > 0) {
+          return {
+            filePath: resolved,
+            filename: "thayllon-private-control-debug.apk",
+            sizeBytes: stat.size,
+            updatedAt: stat.mtime.toISOString(),
+          };
+        }
+      }
+    } catch {
+      // Ignore unreadable candidate
+    }
+  }
+  return null;
+}
+
+app.get("/api/download/apk/status", (_req, res) => {
+  const found = findAvailableApk();
+  if (!found) {
+    res.json({
+      available: false,
+      filename: "thayllon-private-control-debug.apk",
+      sizeBytes: 0,
+      updatedAt: null,
+      githubRepo: GITHUB_APK_REPO,
+      workflowUrl: GITHUB_APK_WORKFLOW_URL,
+      buildCommand: "npm run android:debug-apk",
+      reason:
+        "Nenhum binário .apk foi compilado localmente no servidor. Utilize o GitHub Actions ou execute o script de build Android para gerar o instalador.",
+    });
+    return;
+  }
+
+  res.json({
+    available: true,
+    filename: found.filename,
+    sizeBytes: found.sizeBytes,
+    updatedAt: found.updatedAt,
+    githubRepo: GITHUB_APK_REPO,
+    workflowUrl: GITHUB_APK_WORKFLOW_URL,
+    buildCommand: "npm run android:debug-apk",
+  });
+});
+
+app.get("/api/download/apk", (_req, res) => {
+  const found = findAvailableApk();
+  if (!found) {
+    res.status(404).json({
+      available: false,
+      error: "Arquivo APK ainda não compilado neste servidor. Baixe o último build via GitHub Actions.",
+      workflowUrl: GITHUB_APK_WORKFLOW_URL,
+    });
+    return;
+  }
+
+  res.setHeader("Content-Type", "application/vnd.android.package-archive");
+  res.setHeader("Content-Disposition", `attachment; filename="${found.filename}"`);
+  res.setHeader("Content-Length", String(found.sizeBytes));
+  res.sendFile(found.filePath);
+});
+
+// ==================== 24H AUTOMATIC VAULT BACKUP SNAPSHOTS ====================
+const SENSITIVE_BACKUP_KEYS = new Set([
+  "token",
+  "authToken",
+  "pin",
+  "pinHash",
+  "currentPin",
+  "newPin",
+  "deviceKey",
+  "deviceKeyHash",
+  "secret",
+  "clientSecret",
+  "password",
+]);
+
+function stripSensitiveBackupFields(input: unknown, depth = 0): unknown {
+  if (depth > 8 || input === null || input === undefined) return input;
+  if (Array.isArray(input)) {
+    return input.map((item) => stripSensitiveBackupFields(item, depth + 1));
+  }
+  if (typeof input === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(input as Record<string, unknown>)) {
+      if (SENSITIVE_BACKUP_KEYS.has(k)) continue;
+      out[k] = stripSensitiveBackupFields(v, depth + 1);
+    }
+    return out;
+  }
+  return input;
+}
+
+interface StoredBackupSnapshot {
+  id: string;
+  savedAt: string;
+  nextBackupAt: string;
+  source: "auto_24h" | "manual";
+  sizeBytes: number;
+  owner: {
+    fullName: string;
+    maskedCpf: string;
+  };
+  state: Record<string, unknown>;
+}
+
+interface BackupHistoryFile {
+  cpfId: string;
+  lastAutoBackupAt: string;
+  nextAutoBackupAt: string;
+  snapshots: StoredBackupSnapshot[];
+}
+
+function resolveBackupPath(cpfId: string): string | null {
+  if (!/^[a-f0-9]{64}$/.test(cpfId)) return null;
+  const target = path.resolve(VAULT_DIR, `backups_${cpfId}.json`);
+  if (!target.startsWith(VAULT_DIR + path.sep)) return null;
+  return target;
+}
+
+function readBackupHistory(cpfId: string): BackupHistoryFile | null {
+  const filePath = resolveBackupPath(cpfId);
+  if (!filePath || !fs.existsSync(filePath)) return null;
+  try {
+    return JSON.parse(fs.readFileSync(filePath, "utf8")) as BackupHistoryFile;
+  } catch {
+    return null;
+  }
+}
+
+function writeBackupHistory(history: BackupHistoryFile): boolean {
+  const filePath = resolveBackupPath(history.cpfId);
+  if (!filePath) return false;
+  const tmpPath = `${filePath}.tmp`;
+  fs.writeFileSync(tmpPath, JSON.stringify(history, null, 2), "utf8");
+  fs.renameSync(tmpPath, filePath);
+  return true;
+}
+
+app.post("/api/vault/backup", requireVaultAuth, (req: AuthenticatedRequest, res) => {
+  const cpfId = req.authCpfId!;
+  const vault = readVault(cpfId);
+  if (!vault) {
+    res.status(404).json({ error: "Cofre não encontrado." });
+    return;
+  }
+
+  const body = (req.body || {}) as {
+    appState?: Record<string, unknown>;
+    source?: "auto_24h" | "manual";
+  };
+
+  if (!body.appState || typeof body.appState !== "object" || Array.isArray(body.appState)) {
+    res.status(400).json({ error: "Estado do backup inválido." });
+    return;
+  }
+
+  const sanitizedState = stripSensitiveBackupFields(body.appState) as Record<string, unknown>;
+  const now = new Date();
+  const savedAt = now.toISOString();
+  const nextBackupAt = new Date(now.getTime() + 24 * 60 * 60 * 1000).toISOString();
+  const serializedSize = Buffer.byteLength(JSON.stringify(sanitizedState), "utf8");
+
+  const snapshot: StoredBackupSnapshot = {
+    id: `bkp-${Date.now()}-${crypto.randomBytes(3).toString("hex")}`,
+    savedAt,
+    nextBackupAt,
+    source: body.source === "manual" ? "manual" : "auto_24h",
+    sizeBytes: serializedSize,
+    owner: {
+      fullName: vault.profile.fullName,
+      maskedCpf: vault.profile.maskedCpf,
+    },
+    state: sanitizedState,
+  };
+
+  const existing = readBackupHistory(cpfId);
+  const nextSnapshots = [snapshot, ...(existing?.snapshots ?? [])].slice(0, 5);
+
+  writeBackupHistory({
+    cpfId,
+    lastAutoBackupAt: savedAt,
+    nextAutoBackupAt: nextBackupAt,
+    snapshots: nextSnapshots,
+  });
+
+  res.json({
+    savedAt,
+    nextBackupAt,
+    sizeBytes: serializedSize,
+    snapshotCount: nextSnapshots.length,
+  });
+});
+
+app.get("/api/vault/backup/latest", requireVaultAuth, (req: AuthenticatedRequest, res) => {
+  const cpfId = req.authCpfId!;
+  const history = readBackupHistory(cpfId);
+  if (!history || history.snapshots.length === 0) {
+    res.json({ available: false, snapshots: [], lastBackup: null });
+    return;
+  }
+  const latest = history.snapshots[0];
+  res.json({
+    available: true,
+    lastAutoBackupAt: history.lastAutoBackupAt,
+    nextAutoBackupAt: history.nextAutoBackupAt,
+    snapshotCount: history.snapshots.length,
+    snapshots: history.snapshots,
+    lastBackup: latest,
+  });
+});
+
 app.get("/api/health", (_req, res) => {
-  res.json({ status: "ok", service: "Thayllon Private Control" });
+  res.json({ status: "ok", service: "ORBE Finanças" });
 });
 
 app.use("/api", (_req, res) => {
@@ -794,6 +1291,8 @@ app.get("/favicon.ico", (_req, res) => {
 });
 
 async function startServer() {
+  const httpServer = http.createServer(app);
+
   if (process.env.NODE_ENV !== "production") {
     app.get("/manifest.webmanifest", (_req, res) => {
       const manifestPath = path.resolve(__dirname, "public", "manifest.json");
@@ -806,7 +1305,11 @@ async function startServer() {
 
     const { createServer: createViteServer } = await import("vite");
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        ws: { server: httpServer },
+        allowedHosts: [".run.app", "localhost", "127.0.0.1"],
+      },
       appType: "spa",
     });
     app.use(vite.middlewares);
@@ -818,8 +1321,8 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, "0.0.0.0", () => {
-    console.log(`Thayllon Private Control server running on http://0.0.0.0:${PORT}`);
+  httpServer.listen(PORT, "0.0.0.0", () => {
+    console.log(`ORBE Finanças server running on http://0.0.0.0:${PORT}`);
   });
 }
 
